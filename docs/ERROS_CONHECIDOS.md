@@ -1,6 +1,6 @@
 # Erros conhecidos — Ateky Organizacional
 
-Base de lições aprendidas. Consultada pelas skills `ateky-analisar` e `ateky-erros`.
+Base de lições aprendidas. Consultada pelas skills `ateky-analisar`, `ateky-erros` e `ateky-aprender-com-erros`.
 
 ### EK-001 — Funções declaradas duas vezes
 - Data: 2026-11-12 · Ocorrências: 1
@@ -106,3 +106,45 @@ Base de lições aprendidas. Consultada pelas skills `ateky-analisar` e `ateky-e
 - Causa: o verificador só checava arquivos `.js`.
 - Solução: verificador extrai os `<script>` de `src/html` e roda `node --check` (`SINTAXE_HTML`).
 - Regra para o futuro: toda nova linguagem/pasta em `src/` precisa entrar no verificador e no build no mesmo commit.
+
+### EK-016 — Arquivo local apontava para o Google Drive
+- Data: 2026-11-30 · Ocorrências: 1
+- Sintoma: um documento registrado no servidor local aparecia com um link externo que não abria seu arquivo original.
+- Causa: a interface tratava IDs gerados pelo emulador como IDs do Google Drive.
+- Solução: o envio grava diretamente no PostgreSQL e o download usa a rota autenticada da plataforma. A listagem, a conferência e a análise consideram o registro quando o arquivo correspondente está no banco.
+- Regra para o futuro: ao alterar o fluxo de documentos, verifique o envio, a igualdade dos bytes no download e a recusa sem sessão. Confira também que referências externas e registros sem arquivo ficam fora da listagem e da conferência.
+
+### EK-017 — PowerShell removeu o parâmetro da consulta PostgreSQL
+- Data: 2026-11-30 · Ocorrências: 1
+- Sintoma: o PostgreSQL retornou `42601` ao executar uma consulta administrativa que terminava com `= $1`.
+- Causa: o comando JavaScript estava dentro de aspas duplas no PowerShell, que expandiu `$1` antes de chamar o Node.
+- Solução: executar o JavaScript de um arquivo ou enviá-lo ao Node por um here-string literal do PowerShell.
+- Regra para o futuro: preserve os marcadores `$1`, `$2` e demais parâmetros em comandos PostgreSQL e execute uma consulta curta no banco de testes para confirmar a passagem dos valores.
+
+### EK-018 — Dashboard não mostrava o arquivo logo após o envio
+- Data: 2026-11-30 · Ocorrências: 1
+- Sintoma: o documento estava no banco, mas o dashboard ainda podia apresentar zero depois do envio.
+- Causa: o envio conservava os filtros anteriores e podia ignorar a recarga quando uma consulta já estava em andamento.
+- Solução: após gravar, buscar um estado novo, abrir o dashboard na operadora e competência do envio e contar documentos antes do limite da listagem.
+- Regra para o futuro: teste o envio com filtro anterior e consulta em andamento. Confirme o nome do arquivo e os indicadores de documentos e de leitura no dashboard.
+
+### EK-019 — Planilha DETRAF trazia células sem endereço e abas repetidas
+- Data: 2026-11-30 · Ocorrências: 1
+- Sintoma: o leitor padrão não abria o XLSX enviado no teste. O arquivo continha duas abas com os mesmos registros.
+- Causa: o relatório exportava células em sequência sem o atributo de endereço no XML e incluía uma segunda cópia dos dados.
+- Solução: completar os endereços na cópia usada para leitura e identificar abas DETRAF idênticas antes de totalizar.
+- Regra para o futuro: ao mudar o leitor, teste o layout XLSX com células sequenciais e abas repetidas. Compare o total gerado com a soma das linhas únicas por aba e preserve o arquivo recebido.
+
+### EK-020 — Data UTC aparecia como o dia seguinte em Brasília
+- Data: 2026-11-30 · Ocorrências: 1
+- Sintoma: o histórico e a data de importação podiam mostrar o dia seguinte para ações realizadas à noite em Brasília.
+- Causa: os horários de auditoria eram exibidos diretamente em UTC e a data de envio era obtida cortando a string ISO.
+- Solução: converter os instantes para `America/Sao_Paulo` na apresentação e nos agrupamentos por dia do relatório SQL. Datas de competência e vencimento preservam o valor informado.
+- Regra para o futuro: teste o segundo anterior e o primeiro segundo depois da meia-noite de Brasília. Confirme o mesmo dia na tela e no agrupamento SQL.
+
+### EK-021 — Conferir um DETRAF antigo não gerava lançamento financeiro
+- Data: 2026-11-30 · Ocorrências: 1
+- Sintoma: um arquivo DETRAF aparecia como conferido enquanto os valores a pagar e a receber continuavam zerados.
+- Causa: a conferência antiga alterava apenas a situação do documento, sem ler o arquivo original nem registrar uma cobrança.
+- Solução: processar o arquivo armazenado, preservar suas linhas e mostrar o valor identificado. Se os códigos próprios e parceiros estiverem confirmados, criar o lançamento e atualizar o mesmo documento.
+- Regra para o futuro: teste um documento legado conferido, a classificação pendente, a criação do lançamento após configurar os códigos e uma nova tentativa sem duplicar registros.

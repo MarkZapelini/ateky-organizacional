@@ -1,19 +1,37 @@
 #!/usr/bin/env node
 /**
  * Testes automáticos do Ateky Organizacional.
- * Roda o código real de src/js no emulador, numa base TEMPORÁRIA (não toca em .local/).
+ * Roda o código real de src/js no emulador, num banco PostgreSQL descartável (sem usar a base da aplicação).
  * Uso: node tools/testar.mjs   (ou npm test)   — código de saída 1 se algum teste falhar.
  */
-import { mkdtempSync, rmSync } from 'node:fs';
 import * as await_fs from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
+import pg from 'pg';
+import { abrirBanco } from '../backend/postgres.mjs';
+import { lerDocumentoAutomatico } from '../backend/importar-documentos.mjs';
 
-const base = mkdtempSync(join(tmpdir(), 'ateky-teste-'));
-process.env.ATEKY_LOCAL_DIR = base;
-const { chamar, scriptProps, paginaInicial, RAIZ } = await import('./local/emulador.mjs');
-
+if (!process.env.TEST_DATABASE_URL) throw Error('Defina TEST_DATABASE_URL para uma instância de testes PostgreSQL.');
+const raiz = fileURLToPath(new URL('../', import.meta.url));
+const nomeBanco = 'ateky_teste_' + randomUUID().replaceAll('-', '');
+const urlTeste = new URL(process.env.TEST_DATABASE_URL);
+urlTeste.pathname = '/' + nomeBanco;
+const admin = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL, connectionTimeoutMillis: 5000 });
+await admin.connect();
+let criado = false;
+let fecharBanco;
+const prepararTeste = async () => {
+  await admin.query('CREATE DATABASE ' + nomeBanco);
+  criado = true;
+  process.env.DATABASE_URL = urlTeste.toString();
+  execFileSync(process.execPath, [join(raiz, 'backend', 'admin.mjs'), 'preparar'], { stdio: 'pipe' });
+  const emulador = await import('./local/emulador.mjs');
+  fecharBanco = emulador.fecharBanco;
+  return emulador;
+};
 let ok = 0, falhas = [];
 const grupo = t => console.log('\n■ ' + t);
 function teste(nome, fn) {
@@ -26,11 +44,27 @@ function falha(fn, trecho) {
   try { fn(); } catch (e) { if (trecho && !String(e.message).includes(trecho)) throw new Error(`erro diferente do esperado: "${e.message}" (esperava conter "${trecho}")`); return; }
   throw new Error('deveria ter falhado' + (trecho ? ` com "${trecho}"` : ''));
 }
-const api = (n, ...a) => chamar(n, a);
 const SENHA_ADMIN = 'Admin-Teste-1234';
 
 try {
+  const { baixarDocumentoLocal, chamar, scriptProps, paginaInicial, RAIZ } = await prepararTeste();
+  const api = (nome, ...args) => chamar(nome, args);
   grupo('Estrutura e instalação');
+  teste('PostgreSQL preserva dados confirmados e desfaz alterações após erro', () => {
+    const inicial = abrirBanco();
+    try {
+      inicial.transacao(() => inicial.sql('INSERT INTO pastas VALUES (?)').run('teste-persistencia'));
+      falha(() => inicial.transacao(() => {
+        inicial.sql('DELETE FROM pastas WHERE caminho = ?').run('teste-persistencia');
+        throw Error('Interrompido');
+      }), 'Interrompido');
+    } finally { inicial.fechar(); }
+    const reaberto = abrirBanco();
+    try {
+      igual(reaberto.sql('SELECT caminho FROM pastas WHERE caminho = ?').get('teste-persistencia').caminho, 'teste-persistencia');
+      verdade(reaberto.sql('SELECT codigo FROM ateky_analise.licoes WHERE codigo = ?').get('EK-016'));
+    } finally { reaberto.fechar(); }
+  });
   teste('verificador estático sem erros', () => {
     try { execFileSync(process.execPath, [join(RAIZ, 'tools', 'verificar.mjs')], { stdio: 'pipe' }); }
     catch (e) { throw new Error(String(e.stdout).split('\n').filter(l => l.startsWith('ERRO')).join(' | ')); }
@@ -64,6 +98,16 @@ try {
     verdade(h.includes('--org-pink'), 'conteúdo do tema não carregou');
     verdade(h.includes('window.dtInicializar'), 'DETRAF ausente');
     verdade(!h.includes('<?'), 'template não processado');
+  });
+  teste('o relógio da interface mantém o dia da ação no fuso de Brasília', () => {
+    const script = paginaInicial().match(/<script id="atekyRelogioBrasilia">([\s\S]*?)<\/script>/)[1];
+    const formatar = runInNewContext(script + '\natekyBrasilia');
+    igual(formatar('2026-12-01T02:59:59.999Z', 'diaISO'), '2026-11-30');
+    igual(formatar('2026-12-01T02:59:59.999Z', 'data'), '30/11/2026');
+    igual(formatar('2026-12-01T02:59:59.999Z', 'hora'), '23:59');
+    igual(formatar('2026-12-01T03:00:00.000Z', 'diaISO'), '2026-12-01');
+    igual(formatar('2026-12-01T03:00:00.000Z', 'hora'), '00:00');
+    igual(formatar('2026-12-01', 'data'), '01/12/2026');
   });
 
   grupo('Login e sessão');
@@ -135,7 +179,66 @@ try {
 
   grupo('DETRAF — documentos');
   const b64 = s => Buffer.from(s).toString('base64');
+  teste('referências externas e arquivos ausentes ficam fora da plataforma', () => {
+    const digest = 'a'.repeat(64);
+    for (const [id, drive_id] of [['doc-externo', 'drive_externo_exemplo'], ['doc-ausente', 'arquivo_local_' + 'b'.repeat(32)]]) {
+      chamar('dxAnexar_', ['Documentos', { id, drive_id, hash_sha256: digest, operadora: OP,
+        competencia: '2026-10', tipo: 'NF_RECEBIDA', nome_original: 'externo.csv' }], { permitirPrivada: true });
+      falha(() => baixarDocumentoLocal(T, id), 'não encontrado');
+      falha(() => api('dxRegistrarConferencia', TM, id, true), 'não encontrado');
+      verdade(!api('dxCarregar', T).documentos.some(doc => doc.id === id));
+    }
+    const checagem = api('dxConferenciaDocumental', T, OP, '2026-10');
+    igual(checagem.find(doc => doc.tipo === 'NF_RECEBIDA').status, 'PENDENTE');
+    verdade(!paginaInicial().includes('drive.google.com'));
+    const banco = abrirBanco();
+    try {
+      const externos = banco.sql(`SELECT 1 FROM ateky_analise.documentos_por_competencia
+        WHERE operadora_id = ? AND competencia = ? AND tipo = ?`).get(OP, '2026-10', 'NF_RECEBIDA');
+      igual(externos, undefined);
+    } finally { banco.fechar(); }
+  });
   teste('upload de CSV', () => igual(api('dxEnviarDocumento', TM, { operadora_id: OP, competencia: '2026-10', tipo: 'DETRAF_RECEBIDO', nome: 'det.csv', base64: b64('a;b\n1;2') }).status, 'AGUARDANDO_LEITURA'));
+  teste('dashboard atualiza o total documental após importação e conferência', () => {
+    const resumo = () => api('dxCarregar', T).resumoDocumentos.find(r => r.operadora === OP && r.competencia === '2026-10');
+    const { id } = api('dxEnviarDocumento', TM, { operadora_id: OP, competencia: '2026-10',
+      tipo: 'COMPROVANTE', nome: 'dashboard.csv', base64: b64('valor\n10') });
+    igual(resumo().total, 2);
+    igual(resumo().aguardando, 2);
+    api('dxRegistrarConferencia', TM, id, true);
+    igual(resumo().total, 2);
+    igual(resumo().aguardando, 1);
+  });
+  teste('cobranças recebidas e emitidas guardam suas referências e comprovantes', () => {
+    const doc = api('dxCarregar', T).documentos.find(r => r.nome_original === 'det.csv');
+    const dados = { operadora_id: OP, competencia: '2026-10', valor: '123,45', data_emissao: '2026-11-02' };
+    const recebida = api('dxSalvarRegistro', TM, 'financeiro', {
+      ...dados, natureza: 'PAGAR', documento_id: doc.id, referencia_cobranca: 'NF-101',
+      protocolo: 'OP-20', contato_cobranca: 'Contas a receber'
+    }).id;
+    const emitida = api('dxSalvarRegistro', TM, 'financeiro', {
+      ...dados, natureza: 'RECEBER', referencia_cobranca: 'NF-202'
+    }).id;
+    const lista = api('dxCarregar', T).financeiro;
+    const pagar = lista.find(r => r.id === recebida), receber = lista.find(r => r.id === emitida);
+    igual(pagar.natureza, 'PAGAR');
+    igual(pagar.documento_id, doc.id);
+    igual(pagar.protocolo, 'OP-20');
+    igual(pagar.contato_cobranca, 'Contas a receber');
+    igual(receber.natureza, 'RECEBER');
+    igual(receber.referencia_cobranca, 'NF-202');
+    igual(receber.data_emissao, '2026-11-02');
+    falha(() => api('dxSalvarRegistro', TM, 'financeiro', {
+      ...dados, natureza: 'PAGAR', competencia: '2026-09', documento_id: doc.id
+    }), 'mesma operadora e competência');
+    api('dxSalvarRegistro', TM, 'financeiro', {
+      ...dados, id: recebida, natureza: 'PAGAR', status: 'BAIXADO', data_baixa: '2026-11-09'
+    });
+    const baixada = api('dxCarregar', T).financeiro.find(r => r.id === recebida);
+    igual(baixada.documento_id, doc.id);
+    igual(baixada.referencia_cobranca, 'NF-101');
+    igual(baixada.status, 'BAIXADO');
+  });
   teste('mesmo arquivo duplicado recusado', () => falha(() => api('dxEnviarDocumento', TM, { operadora_id: OP, competencia: '2026-10', tipo: 'DETRAF_RECEBIDO', nome: 'det2.csv', base64: b64('a;b\n1;2') }), 'já cadastrado'));
   teste('extensão proibida recusada (.exe)', () => falha(() => api('dxEnviarDocumento', TM, { operadora_id: OP, competencia: '2026-10', tipo: 'OUTRO', nome: 'virus.exe', base64: b64('x') }), 'Formato'));
   teste('base64 inválido recusado', () => falha(() => api('dxEnviarDocumento', TM, { operadora_id: OP, competencia: '2026-10', tipo: 'OUTRO', nome: 'a.csv', base64: '<<script>>' }), 'inválido'));
@@ -146,15 +249,134 @@ try {
     api('dxAtivarOperadora', T, OP, true, 'teste');
   });
   teste('conferência marca DETRAF_RECEBIDO como ARQUIVADO', () => {
-    const c = api('dt2Conferencia', T, OP, '2026-10');
-    igual(c.checagem.find(x => x.tipo === 'DETRAF_RECEBIDO').status, 'ARQUIVADO');
-    igual(c.checagem.find(x => x.tipo === 'NF_RECEBIDA').status, 'PENDENTE');
+    const checagem = api('dxConferenciaDocumental', T, OP, '2026-10');
+    igual(checagem.find(x => x.tipo === 'DETRAF_RECEBIDO').status, 'ARQUIVADO');
+    igual(checagem.find(x => x.tipo === 'NF_RECEBIDA').status, 'PENDENTE');
+    falha(() => api('dxConferenciaDocumental', T, OP, '2026-13'), 'Competência');
+  });
+  teste('download local devolve o original e exige sessão', () => {
+    const doc = api('dxCarregar', T).documentos.find(x => x.nome_original === 'det.csv');
+    const arquivo = baixarDocumentoLocal(T, doc.id);
+    igual(arquivo.nome, 'det.csv');
+    igual(arquivo.base64, b64('a;b\n1;2'));
+    falha(() => baixarDocumentoLocal('', doc.id), 'Sessao invalida');
+  });
+  teste('conferência manual registra a alteração e pode ser reaberta', () => {
+    const doc = api('dxCarregar', T).documentos.find(x => x.nome_original === 'det.csv');
+    igual(api('dxRegistrarConferencia', TM, doc.id, true).status, 'CONFERIDO');
+    igual(api('dxCarregar', T).documentos.find(x => x.id === doc.id).status, 'CONFERIDO');
+    const alteracao = api('dxCarregar', T).historico.find(x => x.registro_id === doc.id && x.depois === 'CONFERIDO');
+    igual(alteracao.operadora_id, OP);
+    igual(alteracao.competencia, '2026-10');
+    igual(api('dxRegistrarConferencia', TM, doc.id, false).status, 'AGUARDANDO_LEITURA');
+  });
+  teste('análise SQL separa os dois sentidos e acompanha conferência e histórico', () => {
+    const banco = abrirBanco();
+    try {
+      const cobrancas = banco.sql(`SELECT natureza, status, valor_total
+        FROM ateky_analise.cobrancas_por_competencia WHERE operadora_id = ? AND competencia = ?`)
+        .all(OP, '2026-10');
+      igual(cobrancas.find(r => r.natureza === 'PAGAR' && r.status === 'PENDENTE')?.valor_total, '2000');
+      igual(cobrancas.find(r => r.natureza === 'RECEBER' && r.status === 'PENDENTE')?.valor_total, '123.45');
+      const documentos = banco.sql(`SELECT documentos FROM ateky_analise.documentos_por_competencia
+        WHERE operadora_id = ? AND competencia = ? AND status = ?`).get(OP, '2026-10', 'AGUARDANDO_LEITURA');
+      igual(documentos?.documentos, '1');
+      verdade(banco.sql(`SELECT 1 FROM ateky_analise.alteracoes_por_entidade
+        WHERE entidade = ? AND competencia = ? AND acao = ?`).get('Documentos', '2026-10', 'EDITAR'));
+    } finally { banco.fechar(); }
   });
 
+  grupo('DETRAF — leitura automática');
+  const nf = txt => ({ nome: 'dados.csv', base64: b64(txt) });
+  const nota = nf('Operadora;Competência;Tipo documento;Referência;Valor;Vencimento\nALF;11/2026;NF_ENVIADA;TESTE-AUTO;50,90;08/12/2026');
+  const linhasNota = await lerDocumentoAutomatico(nota);
+  teste('importação identifica operadora, mês, direção e preenche a cobrança no dashboard', () => {
+    const doc = api('dxImportarDocumento', T, nota, linhasNota);
+    igual(doc.status, 'PROCESSADO');
+    igual(doc.operadora_id, OP);
+    igual(doc.competencia, '2026-11');
+    const pag = api('dxCarregar', T);
+    const c = pag.financeiro.find(r => r.documento_id === doc.id);
+    igual(c.natureza, 'RECEBER');
+    igual(c.valor, 50.90);
+    igual(c.vencimento, '2026-12-08');
+    igual(pag.resumoDocumentos.find(r => r.operadora === OP && r.competencia === '2026-11').aguardando, 0);
+    falha(() => api('dxImportarDocumento', T, nota, linhasNota), 'já cadastrada');
+  });
+  const invalido = nf('operadora;competencia;tipo_documento;referencia_cobranca;valor;status;data_baixa\n' +
+    'ALF;2026-11;NF_ENVIADA;ANTES-DO-ERRO;25;PENDENTE;\n' +
+    'ALF;2026-11;NF_ENVIADA;ERRO;35;BAIXADO;');
+  const linhasInvalidas = await lerDocumentoAutomatico(invalido);
+  teste('uma linha inválida desfaz os lançamentos e o original da importação', () => {
+    const antes = api('dxCarregar', T).documentos.length;
+    falha(() => api('dxImportarDocumento', T, invalido, linhasInvalidas), 'data da baixa');
+    const depois = api('dxCarregar', T);
+    igual(depois.documentos.length, antes);
+    verdade(!depois.financeiro.some(r => r.referencia_cobranca === 'ANTES-DO-ERRO'));
+  });
+  const trafego = nf('CREDORA;DEVEDORA;CICLO REFERÊNCIA;PERÍODO DE TRÁFEGO;POI;TIPO RELATÓRIO;DESCRITOR;GH;' +
+    'CHAMADAS;DURAÇÃO;TARIFA;VALOR LÍQUIDO;PIS/COFINS;VALOR ICMS;TOTAL(R$);ÁREA LOCAL\n' +
+    'A1;PRP;202612;202611;POI1;00;LENV;N;2;250;0,005;9;0,25;0,75;10;48\n' +
+    'A1;PRP;202612;202611;POI2;00;LENV;N;4;500;0,005;18;0,50;1,50;20;48');
+  const linhasTrafego = await lerDocumentoAutomatico(trafego);
+  teste('layout DETRAF preserva detalhes e consolida a cobrança a pagar', () => {
+    falha(() => api('dxImportarDocumento', T, trafego, linhasTrafego), 'tipo Própria');
+    const legado = api('dxEnviarDocumento', T, { ...trafego, operadora_id: OP, competencia: '2026-12', tipo: 'DETRAF_RECEBIDO' });
+    api('dxRegistrarConferencia', T, legado.id, true);
+    const pendente = api('dxReprocessarDocumento', T, legado.id, trafego, linhasTrafego);
+    igual(pendente.status, 'PENDENTE_CLASSIFICACAO');
+    igual(pendente.valor_identificado, 30);
+    igual(api('dxTrafegoDocumento', T, legado.id).length, 2);
+    igual(api('dxCarregar', T).resumoDocumentos.find(r => r.operadora === OP && r.competencia === '2026-12').centavosSemClassificacao, 3000);
+    verdade(!api('dxCarregar', T).financeiro.some(r => r.documento_id === legado.id));
+    api('dxSalvarOperadora', T, { nome: 'Operadora própria teste', sigla: 'PRP', tipo: 'Propria', codigos: 'PRP' });
+    const doc = api('dxReprocessarDocumento', T, legado.id, trafego, linhasTrafego);
+    igual(doc.id, legado.id);
+    igual(doc.totais.trafego, 2);
+    igual(doc.totais.financeiro, 1);
+    const c = api('dxCarregar', T).financeiro.find(r => r.documento_id === doc.id);
+    igual(c.natureza, 'PAGAR'); igual(c.valor, 30);
+    const linhas = api('dxTrafegoDocumento', T, doc.id);
+    igual(linhas[0].periodo_de_trafego, '2026-11'); igual(linhas[1].poi, 'POI2');
+    igual(String(linhas[0].tarifa), '0,005');
+    igual(api('dxReprocessarDocumento', T, legado.id, trafego, linhasTrafego).jaProcessado, true);
+    igual(api('dxCarregar', T).financeiro.filter(r => r.documento_id === doc.id).length, 1);
+    igual(api('dxCarregar', T).resumoDocumentos.find(r => r.operadora === OP && r.competencia === '2026-12').centavosSemClassificacao, 0);
+  });
+  teste('relatório SQL separa as alterações pela meia-noite de Brasília', () => {
+    for (const instante of ['2026-12-01T02:59:59.000Z', '2026-12-01T03:00:00.000Z']) {
+      chamar('dxAnexar_', ['DT2_HistoricoAlteracoes', {
+        id: randomUUID(), entidade: 'TesteBrasilia', acao: 'EDITAR', data_hora: instante
+      }], { permitirPrivada: true });
+    }
+    const banco = abrirBanco();
+    try {
+      const dias = banco.sql(`SELECT dia_brasilia::text AS dia FROM ateky_analise.alteracoes_por_dia_brasilia
+        WHERE entidade = ? ORDER BY dia_brasilia`).all('TesteBrasilia');
+      igual(dias.map(r => r.dia).join(','), '2026-11-30,2026-12-01');
+    } finally { banco.fechar(); }
+  });
+  teste('baixa rápida registra pagamento e recebimento e impede repetição', () => {
+    for (const natureza of ['PAGAR','RECEBER']) {
+      const { id } = api('dxSalvarRegistro', TM, 'financeiro', { operadora_id: OP,
+        competencia: '2026-12', natureza, valor: 42, descricao: 'Teste de baixa' });
+      falha(() => api('dxRegistrarBaixa', TM, id, '2026-11-31'), 'Data inválida');
+      igual(api('dxRegistrarBaixa', TM, id, '2026-11-30', 'Confirmado').data_baixa, '2026-11-30');
+      falha(() => api('dxRegistrarBaixa', TM, id, '2026-12-01'), 'em aberto');
+      const painel = api('dxCarregar', T);
+      const financeiro = painel.financeiro.find(r => r.id === id);
+      igual(financeiro.status, 'BAIXADO'); igual(financeiro.valor, 42); igual(financeiro.natureza, natureza);
+      const log = painel.historico.find(r => r.registro_id === id && r.campo === 'data_baixa' && r.acao === 'EDITAR');
+      igual(log.depois, '2026-11-30'); igual(log.motivo, 'Confirmado');
+      igual(log.operadora_id, OP);
+    }
+  });
   grupo('Encerramento');
   teste('sair invalida a sessão', () => { api('orgaSair', T); falha(() => api('orgaMeuPerfil', T), 'expirada'); });
 } finally {
-  rmSync(base, { recursive: true, force: true });
+  fecharBanco?.();
+  try { if (criado) await admin.query('DROP DATABASE ' + nomeBanco + ' WITH (FORCE)'); }
+  finally { await admin.end(); }
 }
 
 console.log(`\n${falhas.length ? '✖' : '✔'} ${ok} passaram, ${falhas.length} falharam.`);

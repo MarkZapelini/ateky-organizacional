@@ -6,9 +6,13 @@ function dt2Conferencia(sessao, operadoraId, competencia) {
   const op = dt2Linhas_('Operadoras').find(r => r.id === operadoraId);
   if (!op) throw Error('Operadora não encontrada.');
   const docs = dt2Linhas_('Documentos').filter(r => r.operadora === operadoraId && r.competencia === competencia);
+  return dt2ConferirDocumentos_(op, competencia, docs);
+}
+
+function dt2ConferirDocumentos_(op, competencia, docs) {
   const required = DT2.tipos.filter(t =>
     !['CONTESTACAO', 'COMPROVANTE', 'OUTRO'].includes(t) &&
-    !(t === 'ENCONTRO_CONTAS' && op.encontro_contas !== true)
+    !(t === 'ENCONTRO_CONTAS' && (op.encontro_regra ? op.encontro_regra !== 'Obrigatorio' : !dxFlag_(op.encontro_contas)))
   );
   return {
     operadora: op.nome,

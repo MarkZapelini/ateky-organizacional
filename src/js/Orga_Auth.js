@@ -37,7 +37,8 @@ function orgaMeuPerfil(token) {
   const u = orgaSession_(token);
   return {
     id: u.id, nome: u.nome, login: u.login, email: u.email, setor: u.setor, perfil: u.perfil,
-    permissoes: orgaPermissions_(String(u.perfil))
+    permissoes: orgaPermissions_(String(u.perfil)),
+    consultado_em: new Date().toISOString()
   };
 }
 

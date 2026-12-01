@@ -10,6 +10,7 @@ const DX_CFG = Object.freeze({
   competCab: ['id', 'operadora_id', 'competencia', 'status', 'proxima_acao', 'prazo', 'responsavel', 'observacao', 'criado_em', 'atualizado_em', 'usuario'],
   histCab: ['id', 'data_hora', 'usuario_id', 'usuario_nome', 'usuario_login', 'entidade', 'registro_id', 'operadora_id', 'competencia', 'acao', 'campo', 'antes', 'depois', 'motivo'],
   opExtra: ['sigla', 'tipo', 'codigos', 'encontro_regra', 'observacoes', 'criado_em', 'atualizado_em'],
+  finExtra: ['referencia_cobranca', 'data_emissao', 'protocolo', 'contato_cobranca', 'documento_id'],
   contestExtra: ['tipo_retencao', 'vencimento', 'ultimo_contato', 'proximo_retorno']
 });
 
@@ -89,10 +90,10 @@ function dxLogMudanca_(usuario, entidade, registro, antes, depois, acao, motivo)
   const cab = dxCab_(DX_CFG.historico), aba = dxAba_(DX_CFG.historico), agora = dxData_();
   if (!mudou.length && acao !== 'CRIAR') return;
   const linhas = (mudou.length ? mudou : ['(registro)']).map(c => {
-    const opId = depois.operadora_id || depois.operadora || (entidade === 'Operadoras' ? registro.id : '') || antes?.operadora_id || '';
+    const opId = depois.operadora_id || depois.operadora || (entidade === 'Operadoras' ? registro.id : '') || antes?.operadora_id || registro.operadora || '';
     const o = {
       id: Utilities.getUuid(), data_hora: agora, usuario_id: usuario.id, usuario_nome: usuario.nome, usuario_login: usuario.login,
-      entidade, registro_id: registro.id, operadora_id: opId, competencia: depois.competencia || antes?.competencia || '', acao,
+      entidade, registro_id: registro.id, operadora_id: opId, competencia: depois.competencia || antes?.competencia || registro.competencia || '', acao,
       campo: c,
       antes: c === '(registro)' ? '' : String(antes && antes[c] !== undefined ? antes[c] : '').slice(0, 1500),
       depois: c === '(registro)' ? 'Registro criado' : String(depois[c] ?? '').slice(0, 1500),
@@ -124,6 +125,7 @@ function dxInstalarComplementos() {
   lock.waitLock(30000);
   try {
     dxNovaColuna_(ss.getSheetByName('Operadoras'), DX_CFG.opExtra);
+    dxNovaColuna_(ss.getSheetByName('Financeiro'), DX_CFG.finExtra);
     dxNovaColuna_(ss.getSheetByName('Contestacoes'), DX_CFG.contestExtra);
     [[DX_CFG.competencias, DX_CFG.competCab], [DX_CFG.historico, DX_CFG.histCab]].forEach(([nome, cols]) => {
       let sh = ss.getSheetByName(nome);
@@ -139,11 +141,33 @@ function dxInstalarComplementos() {
 
 /* ───────────── API chamada pela tela ───────────── */
 
+function dxDocumentosPlataforma_() {
+  if (typeof AtekyArquivos === 'undefined') return [];
+  const documentos = dxLinhas_('Documentos').filter(doc => /^arquivo_local_[a-f0-9]{32}$/.test(doc.drive_id));
+  const hashes = AtekyArquivos.hashes([...new Set(documentos.map(doc => doc.drive_id))]);
+  return documentos.filter(doc => hashes.get(doc.drive_id) === doc.hash_sha256);
+}
+
 function dxCarregar(token) {
   const u = dxAcesso_(token, 'ler');
+  const documentos = dxDocumentosPlataforma_();
+  const resumoDocumentos = new Map();
+  for (const doc of documentos) {
+    const chave = JSON.stringify([doc.operadora, doc.competencia]);
+    const grupo = resumoDocumentos.get(chave) || {
+      operadora: doc.operadora, competencia: doc.competencia, total: 0, aguardando: 0,
+      aguardandoClassificacao: 0, centavosSemClassificacao: 0
+    };
+    grupo.total++;
+    if (doc.status === 'AGUARDANDO_LEITURA') grupo.aguardando++;
+    if (doc.status === 'PENDENTE_CLASSIFICACAO') {
+      grupo.aguardandoClassificacao++;
+      grupo.centavosSemClassificacao += Math.round((Number(doc.valor_identificado) || 0) * 100);
+    }
+    resumoDocumentos.set(chave, grupo);
+  }
   // Limites para evitar que a tela receba milhares de registros em uma única chamada.
-  const take = (nome, limite) => {
-    const all = dxLinhas_(nome);
+  const take = (nome, limite, all = dxLinhas_(nome)) => {
     return {
       items: all.slice(-limite).reverse().map(({ row, ...r }) =>
         Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v instanceof Date ? v.toISOString() : v]))),
@@ -151,17 +175,46 @@ function dxCarregar(token) {
       limitado: all.length > limite
     };
   };
-  const ops = take('Operadoras', 400), docs = take('Documentos', 250), comps = take(DX_CFG.competencias, 500),
+  const ops = take('Operadoras', 400), docs = take('Documentos', 250, documentos), comps = take(DX_CFG.competencias, 500),
     cons = take('Conciliacoes', 300), fin = take('Financeiro', 500), ct = take('Contestacoes', 300),
     pen = take('Pendencias', 400), his = take(DX_CFG.historico, 300), aud = take('Auditoria', 150);
   return {
     admin: String(u.perfil) === 'administrador',
+    consultado_em: dxData_(),
     usuario: { id: u.id, nome: u.nome, perfil: u.perfil },
-    operadoras: ops.items, documentos: docs.items, competencias: comps.items, conciliacoes: cons.items,
+    operadoras: ops.items, documentos: docs.items, resumoDocumentos: [...resumoDocumentos.values()],
+    competencias: comps.items, conciliacoes: cons.items,
     financeiro: fin.items, contestacoes: ct.items, pendencias: pen.items, historico: his.items, auditoria: aud.items,
     limites: Object.fromEntries(Object.entries({ operadoras: ops, documentos: docs, competencias: comps, conciliacoes: cons, financeiro: fin, contestacoes: ct, pendencias: pen, historico: his })
       .map(([k, v]) => [k, { total: v.total, limitado: v.limitado }]))
   };
+}
+
+function dxConferenciaDocumental(token, operadoraId, competencia) {
+  dxAcesso_(token, 'ler');
+  const comp = dxComp_(competencia), op = dxOp_(operadoraId);
+  const documentos = dxDocumentosPlataforma_().filter(doc => doc.operadora === op.id && doc.competencia === comp);
+  return dt2ConferirDocumentos_(op, comp, documentos).checagem;
+}
+
+function dxRegistrarConferencia(token, id, conferido) {
+  const u = dxAcesso_(token, 'editar');
+  if (typeof conferido !== 'boolean') throw Error('Situação de conferência inválida.');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const doc = dxDocumentosPlataforma_().find(r => r.id === id);
+    if (!doc) throw Error('Documento não encontrado.');
+    if (doc.status === 'PENDENTE_CLASSIFICACAO') throw Error('Resolva a classificação do DETRAF antes de conferir.');
+    const status = conferido ? 'CONFERIDO' : 'AGUARDANDO_LEITURA';
+    if (doc.status === status) return { status };
+    dxAtualizar_('Documentos', doc.row, { status });
+    dxLogMudanca_(u, 'Documentos', doc, { status: doc.status }, { status }, 'EDITAR',
+      conferido ? 'Conferência manual do documento.' : 'Conferência documental reaberta.');
+    return { status };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function dxSalvarOperadora(token, d) {
@@ -206,6 +259,25 @@ function dxAtivarOperadora(token, id, ativo, motivo) {
   }
 }
 
+function dxRegistrarBaixa(token, id, data, motivo) {
+  const u = dxAcesso_(token, 'editar');
+  if (!data) throw Error('Informe a data da baixa.');
+  const baixa = dxDataImportacao_(data, false);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const registro = dxLinhas_('Financeiro').find(r => r.id === id);
+    if (!registro) throw Error('Lançamento não encontrado.');
+    if (registro.status !== 'PENDENTE') throw Error('A baixa só pode ser registrada em lançamentos em aberto.');
+    const patch = { status: 'BAIXADO', data_baixa: baixa };
+    dxAtualizar_('Financeiro', registro.row, patch);
+    dxLogMudanca_(u, 'Financeiro', registro, registro, {
+      ...patch, operadora_id: registro.operadora_id, competencia: registro.competencia
+    }, 'EDITAR', motivo || (registro.natureza === 'PAGAR' ? 'Pagamento registrado.' : 'Recebimento registrado.'));
+    return { id, ...patch };
+  } finally { lock.releaseLock(); }
+}
+
 function dxSalvarRegistro(token, tipo, d) {
   const u = dxAcesso_(token, 'editar');
   if (!d || typeof d !== 'object') throw Error('Dados obrigatórios.');
@@ -244,8 +316,19 @@ function dxSalvarRegistro(token, tipo, d) {
       const baixa = dxDia_(d.data_baixa);
       if (status === 'BAIXADO' && !baixa) throw Error('Informe a data da baixa.');
       if (status === 'ESTORNADO' && !dxTexto_(d.observacao, 2000)) throw Error('Informe o motivo do estorno.');
+      const documentoId = dxTexto_(d.documento_id ?? antigo?.documento_id, 80);
+      const mudouDocumento = documentoId !== antigo?.documento_id || antigo?.operadora_id !== op.id || antigo?.competencia !== comp;
+      if (documentoId && mudouDocumento && !dxDocumentosPlataforma_().some(doc =>
+        doc.id === documentoId && doc.operadora === op.id && doc.competencia === comp))
+        throw Error('Selecione um documento da mesma operadora e competência da cobrança.');
       reg = { ...base, natureza, descricao: dxTexto_(d.descricao, 400), valor: dxValor_(d.valor), vencimento: dxDia_(d.vencimento),
-        data_baixa: status === 'BAIXADO' ? baixa : '', status, observacao: dxTexto_(d.observacao, 2000), criado_em: antigo?.criado_em || agora, usuario: u.id };
+        data_baixa: status === 'BAIXADO' ? baixa : '', status, observacao: dxTexto_(d.observacao, 2000),
+        referencia_cobranca: dxTexto_(d.referencia_cobranca ?? antigo?.referencia_cobranca, 120),
+        data_emissao: dxDia_(d.data_emissao ?? antigo?.data_emissao),
+        protocolo: dxTexto_(d.protocolo ?? antigo?.protocolo, 120),
+        contato_cobranca: dxTexto_(d.contato_cobranca ?? antigo?.contato_cobranca, 250),
+        documento_id: documentoId, criado_em: antigo?.criado_em || agora, usuario: u.id };
+      dxNovaColuna_(dxAba_(aba), DX_CFG.finExtra);
 
     } else if (tipo === 'contestacoes') {
       const status = dxTexto_(d.status, 40) || 'ABERTA';
@@ -277,7 +360,11 @@ function dxSalvarRegistro(token, tipo, d) {
 }
 
 function dxEnviarDocumento(token, dados) {
-  const u = dxAcesso_(token, 'importar');
+  return dxGuardarDocumento_(dxAcesso_(token, 'importar'), dados, 'AGUARDANDO_LEITURA');
+}
+
+function dxGuardarDocumento_(u, dados, status, linhasTrafego = 0) {
+  if (typeof AtekyArquivos === 'undefined') throw Error('Envie o arquivo pela plataforma Ateky com armazenamento configurado.');
   if (!dados || typeof dados !== 'object') throw Error('Documento inválido.');
   const op = dxOp_(dados.operadora_id), comp = dxComp_(dados.competencia);
   if (op.ativo !== true) throw Error('Operadora inativa.');
@@ -298,31 +385,19 @@ function dxEnviarDocumento(token, dados) {
 
   const lock = LockService.getScriptLock();
   lock.waitLock(30000);
-  let arquivo = null;
   try {
-    if (dxLinhas_('Documentos').some(r => r.hash_sha256 === digest && r.operadora === op.id && r.competencia === comp && r.tipo === tipo))
+    if (dxDocumentosPlataforma_().some(r => r.hash_sha256 === digest && r.operadora === op.id && r.competencia === comp && r.tipo === tipo))
       throw Error('Documento já cadastrado para esta operadora e competência.');
-    const prop = PropertiesService.getScriptProperties().getProperty('DT2_FOLDER_ID');
-    if (!prop) throw Error('Pasta DETRAF não configurada.');
     const limpa = s => String(s).replace(/[\\/<>:"|?*]/g, '_').slice(0, 80);
-    // Estrutura: <raiz>/<sigla>/<ano>/<mês>/<tipo>
-    let pasta = DriveApp.getFolderById(prop);
-    for (const nome of [limpa(op.sigla || op.nome), comp.slice(0, 4), comp.slice(5), tipo]) pasta = dt2Pasta_(pasta, nome);
     const id = Utilities.getUuid(), nome = [comp, limpa(op.sigla || op.nome), tipo, id.slice(0, 8)].join('_') + '.' + ext;
-    arquivo = pasta.createFile(Utilities.newBlob(bytes, mime[ext], nome));
+    const arquivoId = AtekyArquivos.guardar(nome, mime[ext], bytes);
     const doc = {
-      id, operadora: op.id, competencia: comp, tipo, nome_original: original, nome_drive: nome, drive_id: arquivo.getId(), mime: mime[ext],
-      hash_sha256: digest, status: 'AGUARDANDO_LEITURA', criado_em: dxData_(), usuario: u.id
+      id, operadora: op.id, competencia: comp, tipo, nome_original: original, nome_drive: nome, drive_id: arquivoId, mime: mime[ext],
+      hash_sha256: digest, status, criado_em: dxData_(), usuario: u.id, linhas_trafego: linhasTrafego || ''
     };
     dxAnexar_('Documentos', doc);
-    // A falha da auditoria nao justifica excluir o arquivo ja registrado.
-    try { dxLogMudanca_(u, 'Documentos', doc, {}, doc, 'CRIAR', 'Importação de documento original.'); }
-    catch (logErr) { console.error('Falha na auditoria documental: ' + logErr.message); }
-    arquivo = null; // registrado com sucesso: não enviar para a lixeira
+    dxLogMudanca_(u, 'Documentos', doc, {}, doc, 'CRIAR', 'Importação de documento original.');
     return { id, nome, status: doc.status };
-  } catch (e) {
-    if (arquivo) try { arquivo.setTrashed(true); } catch (ignorado) {}
-    throw e;
   } finally {
     lock.releaseLock();
   }

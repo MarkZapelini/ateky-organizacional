@@ -1,92 +1,163 @@
 /**
  * Emulador local dos serviços do Google Apps Script usados pelo Ateky.
- * Dados ficam em .local/ (planilhas = JSON, Drive = pasta de arquivos).
+ * Dados e arquivos ficam no PostgreSQL do backend.
  * NÃO é o Google real: serve para testar telas e regras localmente.
  */
 import vm from 'node:vm';
-import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync } from 'node:fs';
+import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
+import { abrirBanco } from '../../backend/postgres.mjs';
+import { hashArquivo, idArquivo, salvarLinha } from '../../backend/linhas.mjs';
 
 export const RAIZ = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SRC = join(RAIZ, 'src');
-// ATEKY_LOCAL_DIR permite usar uma base descartável (usada pelos testes automáticos).
-const LOCAL = process.env.ATEKY_LOCAL_DIR || join(RAIZ, '.local');
-const DB = join(LOCAL, 'planilhas');
-const DRIVE = join(LOCAL, 'drive');
-const PROPS = join(LOCAL, 'propriedades.json');
-[LOCAL, DB, DRIVE].forEach(d => mkdirSync(d, { recursive: true }));
-
-const lerJson = (f, padrao) => existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : padrao;
-const gravarJson = (f, v) => writeFileSync(f, JSON.stringify(v, null, 1));
+const banco = abrirBanco();
+const { sql, transacao } = banco;
+const urlBanco = 'ateky-postgres://operacional';
+let emChamada = false;
+export const fecharBanco = banco.fechar;
 
 /* ───── PropertiesService ───── */
-let props = lerJson(PROPS, {});
 const scriptProps = {
-  getProperty: k => (k in props ? props[k] : null),
-  setProperty(k, v) { props[k] = String(v); gravarJson(PROPS, props); return this; },
-  setProperties(o) { Object.assign(props, Object.fromEntries(Object.entries(o).map(([k, v]) => [k, String(v)]))); gravarJson(PROPS, props); return this; },
-  deleteProperty(k) { delete props[k]; gravarJson(PROPS, props); return this; },
-  getProperties: () => ({ ...props })
+  getProperty: chave => sql('SELECT valor FROM propriedades WHERE chave = ?').get(chave)?.valor ?? null,
+  setProperty(chave, valor) {
+    sql('INSERT INTO propriedades VALUES (?, ?) ON CONFLICT (chave) DO UPDATE SET valor = excluded.valor')
+      .run(chave, String(valor));
+    return this;
+  },
+  setProperties(propriedades) {
+    const salvar = () => {
+      for (const [chave, valor] of Object.entries(propriedades)) this.setProperty(chave, valor);
+    };
+    if (emChamada) salvar();
+    else transacao(salvar);
+    return this;
+  },
+  deleteProperty(chave) { sql('DELETE FROM propriedades WHERE chave = ?').run(chave); return this; },
+  getProperties: () => Object.fromEntries(sql('SELECT chave, valor FROM propriedades').all().map(p => [p.chave, p.valor]))
 };
 
 /* ───── SpreadsheetApp ───── */
-const planilhas = new Map(); // id -> {id,name,sheets:[{name,rows,frozen}]}
-for (const f of readdirSync(DB)) if (f.endsWith('.json')) { const p = lerJson(join(DB, f)); planilhas.set(p.id, p); }
-export function salvarTudo() { for (const p of planilhas.values()) gravarJson(join(DB, p.id + '.json'), p); }
-
-const vazio = v => v === '' || v === null || v === undefined;
+const valorCelula = v => typeof v?.toISOString === 'function' ? v.toISOString() : v;
 function wrapSheet(sh) {
-  const lastRow = () => { for (let i = sh.rows.length - 1; i >= 0; i--) if ((sh.rows[i] || []).some(v => !vazio(v))) return i + 1; return 0; };
-  const lastCol = () => Math.max(0, ...sh.rows.map(r => { for (let j = (r || []).length - 1; j >= 0; j--) if (!vazio(r[j])) return j + 1; return 0; }));
+  const lastRow = () => sql('SELECT coalesce(max(numero), 0) AS n FROM linhas WHERE aba_id = ?').get(sh.id).n;
+  const lastCol = () => sql('SELECT coalesce(max(jsonb_array_length(valores)), 0) AS n FROM linhas WHERE aba_id = ?').get(sh.id).n;
   const range = (r, c, nr = 1, nc = 1) => ({
-    getValues: () => Array.from({ length: nr }, (_, i) => Array.from({ length: nc }, (_, j) => { const v = (sh.rows[r - 1 + i] || [])[c - 1 + j]; return vazio(v) ? '' : v; })),
-    setValues(m) { m.forEach((linha, i) => linha.forEach((v, j) => { const ri = r - 1 + i; sh.rows[ri] = sh.rows[ri] || []; sh.rows[ri][c - 1 + j] = v instanceof Date || (v && v.toISOString) ? v.toISOString() : v; })); return this; },
+    getValues() {
+      const registros = sql('SELECT numero, valores FROM linhas WHERE aba_id = ? AND numero BETWEEN ? AND ?')
+        .all(sh.id, r, r + nr - 1);
+      const linhas = new Map(registros.map(linha => [linha.numero, linha.valores]));
+      return Array.from({ length: nr }, (_, i) => {
+        const valores = linhas.get(r + i) || [];
+        return Array.from({ length: nc }, (_, j) => valores[c - 1 + j] ?? '');
+      });
+    },
+    setValues(m) {
+      m.forEach((linha, i) => {
+        const numero = r + i;
+        const atual = sql('SELECT valores FROM linhas WHERE aba_id = ? AND numero = ?').get(sh.id, numero);
+        const valores = atual?.valores ?? [];
+        linha.forEach((v, j) => { valores[c - 1 + j] = valorCelula(v); });
+        salvarLinha(sql, sh.id, numero, valores);
+      });
+      return this;
+    },
     setValue(v) { return this.setValues([[v]]); }
   });
   return {
-    getName: () => sh.name,
+    id: sh.id,
+    getName: () => sh.nome,
     getLastRow: lastRow,
     getLastColumn: lastCol,
     getRange: range,
     getDataRange: () => range(1, 1, Math.max(1, lastRow()), Math.max(1, lastCol())),
-    appendRow(vals) { sh.rows[lastRow()] = vals.map(v => (v && v.toISOString ? v.toISOString() : v)); return this; },
-    setFrozenRows(n) { sh.frozen = n; return this; }
+    appendRow(vals) { salvarLinha(sql, sh.id, lastRow() + 1, vals.map(valorCelula)); },
+    setFrozenRows(n) { sql('UPDATE abas SET linhas_fixas = ? WHERE id = ?').run(n, sh.id); }
   };
 }
 function wrapSs(p) {
   return {
     getId: () => p.id,
-    getName: () => p.name,
-    getUrl: () => 'file:///' + join(DB, p.id + '.json').replace(/\\/g, '/'),
-    getSheets: () => p.sheets.map(wrapSheet),
-    getSheetByName: n => { const s = p.sheets.find(x => x.name === n); return s ? wrapSheet(s) : null; },
-    insertSheet(n) { const s = { name: n, rows: [], frozen: 0 }; p.sheets.push(s); return wrapSheet(s); },
-    deleteSheet(w) { p.sheets = p.sheets.filter(s => s.name !== w.getName()); }
+    getName: () => p.nome,
+    getUrl: () => urlBanco + '#' + p.id,
+    getSheets: () => sql('SELECT id, nome FROM abas WHERE planilha_id = ? ORDER BY id').all(p.id).map(wrapSheet),
+    getSheetByName(n) {
+      const s = sql('SELECT id, nome FROM abas WHERE planilha_id = ? AND nome = ?').get(p.id, n);
+      return s ? wrapSheet(s) : null;
+    },
+    insertSheet(n) {
+      const { id } = sql('INSERT INTO abas (planilha_id, nome) VALUES (?, ?) RETURNING id').get(p.id, n);
+      return wrapSheet({ id, nome: n });
+    },
+    deleteSheet(w) { sql('DELETE FROM abas WHERE planilha_id = ? AND id = ?').run(p.id, w.id); }
   };
 }
 const SpreadsheetApp = {
-  create(name) { const p = { id: 'ss_' + crypto.randomUUID().replace(/-/g, ''), name, sheets: [{ name: 'Sheet1', rows: [], frozen: 0 }] }; planilhas.set(p.id, p); salvarTudo(); return wrapSs(p); },
-  openById(id) { const p = planilhas.get(id); if (!p) throw new Error('Planilha não encontrada: ' + id); return wrapSs(p); }
+  create(nome) {
+    const id = 'ss_' + crypto.randomUUID().replace(/-/g, '');
+    sql('INSERT INTO planilhas VALUES (?, ?)').run(id, nome);
+    const p = wrapSs({ id, nome });
+    p.insertSheet('Sheet1');
+    return p;
+  },
+  openById(id) {
+    const p = sql('SELECT id, nome FROM planilhas WHERE id = ?').get(id);
+    if (!p) throw new Error('Planilha não encontrada: ' + id);
+    return wrapSs(p);
+  }
 };
 
-/* ───── DriveApp ───── */
-function wrapFolder(path) {
+/* ───── Arquivos no PostgreSQL ───── */
+function gravarArquivo(pasta, nome, mime, bytes) {
+  const id = idArquivo();
+  sql('INSERT INTO arquivos VALUES (?, ?, ?, ?, ?, ?)')
+    .run(id, pasta, nome, mime, hashArquivo(bytes), bytes);
+  return id;
+}
+const AtekyArquivos = {
+  guardar(nome, mime, bytes) { return gravarArquivo('', nome, mime, Buffer.from(bytes)); },
+  hashes(ids) {
+    if (!ids.length) return new Map();
+    const arquivos = sql('SELECT id, sha256 FROM arquivos WHERE id = ANY(?::text[])').all(ids);
+    return new Map(arquivos.map(a => [a.id, a.sha256]));
+  }
+};
+
+/* ───── DriveApp (compatibilidade com instaladores do Apps Script) ───── */
+const caminhoPasta = (pai, nome) => [pai, String(nome).replaceAll('\\', '/')].filter(Boolean).join('/');
+function criarPasta(caminho) {
+  sql('INSERT INTO pastas VALUES (?) ON CONFLICT DO NOTHING').run(caminho);
+  return wrapFolder(caminho);
+}
+function wrapFolder(caminho) {
   return {
-    getId: () => 'fld:' + path,
-    getUrl: () => 'file:///' + join(DRIVE, path).replace(/\\/g, '/'),
-    getFoldersByName(n) { const alvo = join(DRIVE, path, n); let dado = existsSync(alvo); return { hasNext: () => dado, next: () => { dado = false; return wrapFolder(join(path, n)); } }; },
-    createFolder(n) { mkdirSync(join(DRIVE, path, n), { recursive: true }); return wrapFolder(join(path, n)); },
+    getId: () => 'fld:' + caminho,
+    getUrl: () => urlBanco + '#drive/' + caminho,
+    getFoldersByName(nome) {
+      const alvo = caminhoPasta(caminho, nome);
+      let existe = Boolean(sql('SELECT 1 FROM pastas WHERE caminho = ?').get(alvo));
+      return { hasNext: () => existe, next() { existe = false; return wrapFolder(alvo); } };
+    },
+    createFolder(nome) { return criarPasta(caminhoPasta(caminho, nome)); },
     createFile(blob) {
-      const f = join(DRIVE, path, blob.getName()); writeFileSync(f, blob._buf);
-      return { getId: () => 'arquivo_local_' + crypto.randomUUID().replace(/-/g, ''), getUrl: () => 'file:///' + f.replace(/\\/g, '/'), setTrashed() {} };
+      const id = gravarArquivo(caminho, blob.getName(), blob.getContentType() || 'application/octet-stream', blob._buf);
+      return {
+        getId: () => id,
+        getUrl: () => urlBanco + '#arquivo/' + id,
+        setTrashed(trashed) { if (trashed) sql('DELETE FROM arquivos WHERE id = ?').run(id); }
+      };
     }
   };
 }
 const DriveApp = {
-  createFolder(n) { mkdirSync(join(DRIVE, n), { recursive: true }); return wrapFolder(n); },
-  getFolderById(id) { const p = String(id).replace(/^fld:/, ''); if (!existsSync(join(DRIVE, p))) throw new Error('Pasta não encontrada: ' + id); return wrapFolder(p); }
+  createFolder(nome) { return criarPasta(caminhoPasta('', nome)); },
+  getFolderById(id) {
+    const caminho = String(id).replace(/^fld:/, '').replaceAll('\\', '/');
+    if (!sql('SELECT 1 FROM pastas WHERE caminho = ?').get(caminho)) throw new Error('Pasta não encontrada: ' + id);
+    return wrapFolder(caminho);
+  }
 };
 
 /* ───── Utilities ───── */
@@ -126,7 +197,7 @@ const HtmlService = {
 /* ───── Contexto com o código de src/ ───── */
 ctx = vm.createContext({
   console, PropertiesService: { getScriptProperties: () => scriptProps },
-  SpreadsheetApp, DriveApp, Utilities, HtmlService,
+  SpreadsheetApp, DriveApp, AtekyArquivos, Utilities, HtmlService,
   LockService: { getScriptLock: () => ({ waitLock() {}, tryLock: () => true, releaseLock() {} }) },
   Logger: { log: (...a) => console.log('[Logger]', ...a) }
 });
@@ -140,11 +211,28 @@ export function chamar(nome, args = [], { permitirPrivada = false } = {}) {
   if (!permitirPrivada && nome.endsWith('_')) throw new Error('Função privada não pode ser chamada pelo navegador: ' + nome);
   const fn = ctx[nome];
   if (typeof fn !== 'function') throw new Error('Script function not found: ' + nome);
-  try { return JSON.parse(JSON.stringify(fn(...args) ?? null)); }
-  finally { salvarTudo(); }
+  return transacao(() => {
+    emChamada = true;
+    try { return JSON.parse(JSON.stringify(fn(...args) ?? null)); }
+    finally { emChamada = false; }
+  });
 }
 /** HTML da página inicial, como o doGet() entregaria. */
 export function paginaInicial() {
   return ctx.doGet().getContent();
 }
+
+export function baixarDocumentoLocal(token, id) {
+  return transacao(() => {
+    ctx.dxAcesso_(token, 'ler');
+    const doc = ctx.dxLinhas_('Documentos').find(r => r.id === id);
+    if (!doc || !/^arquivo_local_[a-f0-9]{32}$/.test(doc.drive_id)) {
+      throw new Error('Documento local não encontrado.');
+    }
+    const arquivo = sql('SELECT conteudo FROM arquivos WHERE id = ? AND sha256 = ?').get(doc.drive_id, doc.hash_sha256);
+    if (!arquivo) throw new Error('Arquivo não encontrado no PostgreSQL.');
+    return { nome: doc.nome_original, base64: Buffer.from(arquivo.conteudo).toString('base64') };
+  });
+}
+
 export { scriptProps };

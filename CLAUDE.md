@@ -61,10 +61,13 @@ No Apps Script a pasta faz parte do nome: telas são `'html/Org_Index'`, estilos
 | Comando | Faz |
 |---|---|
 | `npm run verificar` | Checagem estática (sintaxe, duplicadas, funções ausentes, includes) |
-| `npm test` | 51 testes automáticos numa base temporária |
+| `npm test` | Testes automáticos num banco PostgreSQL descartável |
 | `npm run build` | Gera `dist/` para enviar ao Apps Script (clasp rootDir = dist) |
 | `npm run local:instalar` / `npm run local` | Base e servidor locais em http://localhost:8080 |
 | `tools/tunel-cloudflare.bat` | Publica o servidor local via Cloudflare (o usuário executa) |
+
+O servidor usa PostgreSQL para usuários, sessões, registros, histórico e arquivos originais.
+O schema SQL, a análise e os comandos de atualização e migração ficam em [backend/](backend/README.md).
 
 ## Regras
 - Antes de entregar ou fazer commit: `npm run verificar` com 0 erros **e** `npm test` com 0 falhas.

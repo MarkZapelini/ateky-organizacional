@@ -1,6 +1,30 @@
 <!doctype html><html lang="pt-BR"><head><base target="_top"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ateky Organizacional</title><?!= HtmlService.createHtmlOutputFromFile('css/Org_Base').getContent(); ?>
 <?!= HtmlService.createHtmlOutputFromFile('css/Org_Tema_Global').getContent(); ?>
 <?!= HtmlService.createHtmlOutputFromFile('css/Org_Detraf').getContent(); ?>
+<script id="atekyRelogioBrasilia">
+const atekyBrasilia = (() => {
+  const timeZone = 'America/Sao_Paulo';
+  const br = (opcoes) => new Intl.DateTimeFormat('pt-BR', { timeZone, ...opcoes });
+  const dia = { year: 'numeric', month: '2-digit', day: '2-digit' };
+  const hora = { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };
+  const formatos = {
+    data: br(dia),
+    hora: br(hora),
+    dataHora: br({ ...dia, ...hora, second: '2-digit' }),
+    saudacao: br({ weekday: 'long', day: '2-digit', month: 'long' }),
+    horaDoDia: br({ hour: '2-digit', hourCycle: 'h23' }),
+    diaISO: new Intl.DateTimeFormat('sv-SE', { timeZone, ...dia })
+  };
+  return (valor, formato) => {
+    if (!valor) return '—';
+    if (typeof valor === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(valor)) {
+      return formato === 'data' ? valor.split('-').reverse().join('/') : valor;
+    }
+    const instante = new Date(valor);
+    return Number.isNaN(instante.getTime()) ? '—' : formatos[formato].format(instante);
+  };
+})();
+</script>
 
 </head><body>
 <!-- ═════════ LOGIN ═════════ -->
@@ -65,7 +89,7 @@
     </div>
   </aside>
   <div class="main-area">
-    <header class="topbar"><h3 id="topTitle">Painel Organizacional</h3><span class="pill"><i class="live-dot"></i> Ambiente de testes</span></header>
+    <header class="topbar"><h3 id="topTitle">Painel Organizacional</h3><span class="pill"><i class="live-dot"></i> Sistema em operação</span></header>
     <main class="main-inner">
       <div id="homeHead">
         <div class="hello-date" id="helloDate"></div>
@@ -143,9 +167,10 @@ function load() {
   call('orgaMeuPerfil', [token], r => {
     me = r;
     view('app');
-    const h = new Date().getHours();
+    const agora = r.consultado_em || new Date();
+    const h = Number(atekyBrasilia(agora, 'horaDoDia'));
     $('welcome').textContent = (h < 12 ? 'Bom dia' : h < 18 ? 'Boa tarde' : 'Boa noite') + ', ' + String(me.nome).split(' ')[0];
-    $('helloDate').textContent = new Date().toLocaleDateString('pt-BR', { weekday: 'long', day: '2-digit', month: 'long' });
+    $('helloDate').textContent = atekyBrasilia(agora, 'saudacao');
     $('profileName').textContent = me.nome;
     $('profileRole').textContent = me.perfil;
     $('profileAvatar').textContent = iniciais(me.nome);

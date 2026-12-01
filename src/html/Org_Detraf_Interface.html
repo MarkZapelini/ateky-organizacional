@@ -24,7 +24,9 @@
 <script>
 (function(){
 'use strict';
-let sessao='',dados=null,pagina='central',opDetalhe='',abaDetalhe='resumo',pesquisa='',iniciado=false,carregando=false;
+let sessao='',dados=null,pagina='central',opDetalhe='',abaDetalhe='resumo',pesquisa='',iniciado=false,carregamento=null;
+let filtroFinanceiro='';
+const periodosFinanceirosAbertos=new Map();
 const el=id=>document.getElementById(id);
 const cel=(tag,classe,texto)=>{const n=document.createElement(tag);if(classe)n.className=classe;if(texto!==undefined)n.textContent=String(texto);return n;};
 const limpa=n=>n.replaceChildren();
@@ -32,7 +34,11 @@ const msg=(s,erro=false)=>{const v=el('dxFeedback');if(v){v.textContent=s||'';v.
 function api(nome,...args){return new Promise((resolve,reject)=>google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[nome](...args));}
 function moeda(v){return Number(v||0).toLocaleString('pt-BR',{style:'currency',currency:'BRL'});}
 function compFmt(c){const s=String(c||'');return /^\d{4}-\d{2}$/.test(s)?s.slice(5)+'/'+s.slice(0,4):s;}
-const positivo=v=>v===true||v==='true';
+function statusDocumento(r){return ({
+ AGUARDANDO_LEITURA:'Aguardando leitura',PROCESSADO:'Processado automaticamente',CONFERIDO:'Conferido',
+ PENDENTE_CLASSIFICACAO:'Aguardando cadastro dos códigos'
+})[r.status]||r.status;}
+const positivo=v=>v===true||String(v).toLowerCase()==='true';
 function opNome(id){const o=(dados?.operadoras||[]).find(x=>x.id===id);return o?(o.sigla||o.nome):'Operadora indisponível';}
 function fOp(){return el('dxFiltroOp')?.value||'';}
 function fComp(){return el('dxFiltroComp')?.value||'';}
@@ -44,10 +50,47 @@ function aviso(texto){return cel('div','dx-warning',texto);}
 function vazio(texto){return cel('div','dx-empty',texto||'Nenhum registro encontrado para os filtros selecionados.');}
 function kpis(arr){const r=cel('div','dx-stats');arr.forEach(([label,valor])=>{const c=cel('div','dx-stat');c.append(cel('span','',label),cel('strong','',valor));r.append(c);});return r;}
 function table(headers,registros,render){if(!registros.length)return vazio();const wrap=cel('div','dx-tablewrap'),t=cel('table'),h=cel('thead'),tr=cel('tr');headers.forEach(v=>tr.append(cel('th','',v)));h.append(tr);t.append(h);const body=cel('tbody');registros.forEach(r=>{const tr=cel('tr');render(r).forEach(col=>{const td=cel('td');if(col instanceof Node)td.append(col);else td.textContent=String(col??'—');tr.append(td);});body.append(tr);});t.append(body);wrap.append(t);return wrap;}
-function linkDoc(r){const id=String(r.drive_id||'');if(!/^[A-Za-z0-9_-]{15,}$/.test(id))return 'Arquivo sem link';const a=cel('a','', 'Abrir no Drive');a.target='_blank';a.rel='noopener noreferrer';a.href='https://drive.google.com/file/d/'+id+'/view';return a;}
+function linkDoc(r){
+  const baixar=botao('Baixar arquivo',async()=>{
+   baixar.disabled=true;
+   try{
+    const resposta=await fetch('/api/dxBaixarDocumentoLocal',{
+     method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify([sessao,r.id])
+    });
+    const {ok,result:arquivo,error}=await resposta.json();
+    if(!resposta.ok||!ok)throw Error(error||'Falha ao baixar o documento.');
+    const bytes=Uint8Array.from(atob(arquivo.base64),c=>c.charCodeAt(0));
+    const url=URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));
+    const link=cel('a');link.href=url;link.download=arquivo.nome;link.click();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+   }catch(e){msg(e.message||String(e),true);}finally{baixar.disabled=false;}
+  });
+  return baixar;
+}
 function infoLimites(chave){const o=dados?.limites?.[chave];return o?.limitado?aviso('Exibindo os registros mais recentes. Há '+o.total+' registros em '+chave+'. Esta versão de testes limita o carregamento inicial para proteger o desempenho.'):null;}
 function atualizarOpcoes(){const combo=el('dxFiltroOp'),anterior=combo.value;limpa(combo);combo.append(new Option('Todas as operadoras',''));(dados.operadoras||[]).forEach(o=>combo.append(new Option((o.sigla?o.sigla+' • ':'')+o.nome,o.id)));combo.value=anterior;}
-async function carregar(){if(carregando)return;carregando=true;el('dxRefresh').disabled=true;msg('Carregando registros do DETRAF...');try{dados=await api('dxCarregar',sessao);atualizarOpcoes();render();msg('Atualizado às '+new Date().toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'}));}catch(e){msg(e.message||String(e),true);el('dxPanel').replaceChildren(aviso('Não foi possível carregar: '+(e.message||e)));throw e;}finally{carregando=false;el('dxRefresh').disabled=false;}}
+async function carregar(aposGravar=false){
+ if(carregamento){
+  if(!aposGravar)return carregamento;
+  try{await carregamento;}catch{}
+ }
+ el('dxRefresh').disabled=true;
+ msg('Carregando registros do DETRAF...');
+ const atual=(async()=>{
+  try{
+   dados=await api('dxCarregar',sessao);
+   atualizarOpcoes();render();
+   msg('Atualizado às '+atekyBrasilia(dados.consultado_em || new Date(),'hora')+' (Brasília)');
+  }catch(e){
+   msg('Não foi possível atualizar os dados: '+(e.message||e),true);
+   if(!dados)el('dxPanel').replaceChildren(aviso('Não foi possível carregar o DETRAF.'));
+   throw e;
+  }
+ })();
+ carregamento=atual;
+ try{return await atual;}
+ finally{if(carregamento===atual){carregamento=null;el('dxRefresh').disabled=false;}}
+}
 function mudarPagina(p){pagina=p;opDetalhe='';el('dxNav').querySelectorAll('[data-dx-page]').forEach(b=>b.classList.toggle('active',b.dataset.dxPage===p));render();}
 function render(){if(!dados)return;const destino=el('dxPanel');limpa(destino);if(opDetalhe){renderDetalhe(destino);return;}switch(pagina){case 'central':central(destino);break;case 'dashboard':dashboard(destino);break;case 'operadoras':operadoras(destino);break;case 'documentos':documentos(destino);break;case 'historico':historico(destino);break;default:registros(destino,pagina);}}
 function opsBuscadas(){const q=pesquisa.toLowerCase().trim();return (dados.operadoras||[]).filter(op=>{
@@ -57,12 +100,15 @@ function buscaOP(){const campo=cel('input');campo.id='dxBuscaOP';campo.type='sea
 function montarCards(container){const lista=opsBuscadas().filter(o=>positivo(o.ativo));if(!lista.length){container.append(vazio('Nenhuma operadora ativa encontrada. Cadastre uma OP em Gestão de OPs.'));return;}const g=cel('div','dx-ops');lista.forEach(o=>{const b=cel('button','dx-opcard');b.type='button';b.append(cel('span','dx-opicon','◈'),cel('strong','',o.nome),cel('small','',[(o.tipo||'Parceira'),o.sigla||'',o.codigos?'Código(s): '+o.codigos:''].filter(Boolean).join(' • ')),cel('em','','Abrir dashboard →'));b.addEventListener('click',()=>{opDetalhe=o.id;abaDetalhe='resumo';render();});g.append(b);});container.append(g);}
 function central(destino){destino.append(section('Selecione uma operadora','Acesse o painel, documentos e histórico individual de cada OP.',buscaOP()));const s=cel('div');s.id='dxListaOP';montarCards(s);destino.append(s);}
 function dashboard(destino){
- destino.append(section('Dashboard geral','Posição operacional calculada a partir dos lançamentos cadastrados. Clique em um indicador para abrir a área.'));
+ const escopo=[fOp()?opNome(fOp()):'Todas as operadoras',fComp()?compFmt(fComp()):'Todas as competências'].join(' · ');
+ destino.append(section('Dashboard geral',escopo));
  const fin=filtrados(dados.financeiro),pen=filtrados(dados.pendencias),cts=filtrados(dados.contestacoes),cc=filtrados(dados.conciliacoes),docs=filtrados(dados.documentos);
+ const resumo=filtrados(dados.resumoDocumentos),totalDocs=resumo.reduce((n,r)=>n+r.total,0);
+ const aguardando=resumo.reduce((n,r)=>n+r.aguardando,0);
  const aberto=fin.filter(r=>r.status==='PENDENTE'),soma=t=>aberto.filter(r=>r.natureza===t).reduce((n,r)=>n+Number(r.valor||0),0);
  const pagar=soma('PAGAR'),receber=soma('RECEBER'),saldo=receber-pagar;
  const penAb=pen.filter(r=>r.status!=='RESOLVIDA'),ctsAb=cts.filter(r=>!['ENCERRADA','RETIFICADA'].includes(r.status));
- const hoje=new Date().toISOString().slice(0,10);
+ const hoje=atekyBrasilia(dados.consultado_em || new Date(),'diaISO');
  const vencidos=aberto.filter(r=>r.vencimento&&String(r.vencimento).slice(0,10)<hoje);
  const inteiro=n=>String(Math.round(n));
  // Indicadores principais
@@ -82,16 +128,29 @@ function dashboard(destino){
  destino.append(kp);
  // Indicadores secundários
  const mini=cel('div','dx-minis');
- [['▤','Documentos',docs.length,'documentos'],['◔','Aguardando leitura',docs.filter(x=>x.status==='AGUARDANDO_LEITURA').length,'documentos'],['⇄','Conciliações',cc.length,'conciliacoes'],['⚑','Contestações em aberto',ctsAb.length,'contestacoes'],['▥','Operadoras ativas',(dados.operadoras||[]).filter(x=>positivo(x.ativo)).length,'operadoras']]
+ [['▤','Documentos importados',totalDocs,'documentos'],['◔','Aguardando leitura',aguardando,'documentos'],['⇄','Conciliações',cc.length,'conciliacoes'],['⚑','Contestações em aberto',ctsAb.length,'contestacoes'],['▥','Operadoras ativas',(dados.operadoras||[]).filter(x=>positivo(x.ativo)&&(!fOp()||x.id===fOp())).length,'operadoras']]
   .forEach(([ic,l,n,ir],i)=>{const b=cel('button','dx-mini');b.type='button';b.style.setProperty('--i',i);const v=cel('strong','','0');contar(v,n,inteiro);b.append(cel('span','dx-mini-ic',ic),v,cel('span','dx-mini-l',l));b.addEventListener('click',()=>mudarPagina(ir));mini.append(b);});
  destino.append(mini);
+ if(resumo.some(r=>r.aguardandoClassificacao>0)){
+  const emClassificacao=resumo.reduce((n,r)=>n+(r.centavosSemClassificacao||0),0)/100;
+  destino.append(aviso(moeda(emClassificacao)+' em arquivos DETRAF aguardam a identificação dos códigos para entrar em A pagar ou A receber.'));
+ }
+ if(docs.length){
+  const recentes=painel();
+  recentes.append(section('Últimos documentos importados','',botao('Ver documentos',()=>mudarPagina('documentos'))));
+  recentes.append(table(['Documento','Operadora','Competência','Valor identificado','Situação'],docs.slice(0,5),r=>[
+   r.nome_original,opNome(r.operadora),compFmt(r.competencia),typeof r.valor_identificado==='number'?moeda(r.valor_identificado):'—',statusDocumento(r)
+  ]));
+  const pendente=docs.find(r=>r.status==='PENDENTE_CLASSIFICACAO');
+  if(pendente)recentes.append(aviso(pendente.pendencia_importacao));
+  destino.append(recentes);
+ }
  // Gráfico + vencimentos
  const grid=cel('div','dx-dashgrid');grid.append(graficoFinanceiro(fin),proximosVencimentos(aberto,hoje));destino.append(grid);
  // Documentação por operadora
- const s=painel('Documentação por operadora');const bars=cel('div','dx-bars'),ds=docs;const ops=(dados.operadoras||[]).filter(op=>!fOp()||op.id===fOp());const counts=ops.map(op=>({op,count:ds.filter(d=>d.operadora===op.id).length})).sort((a,b)=>b.count-a.count);const max=Math.max(1,...counts.map(x=>x.count));
+ const s=painel('Documentação por operadora');const bars=cel('div','dx-bars');const ops=(dados.operadoras||[]).filter(op=>!fOp()||op.id===fOp());const counts=ops.map(op=>({op,count:resumo.filter(d=>d.operadora===op.id).reduce((n,r)=>n+r.total,0)})).sort((a,b)=>b.count-a.count);const max=Math.max(1,...counts.map(x=>x.count));
  counts.forEach(x=>{const row=cel('div','dx-barrow');row.title=(x.op.sigla||x.op.nome)+': '+x.count+' documento(s)';row.append(cel('span','',x.op.sigla||x.op.nome));const track=cel('div','dx-track'),bar=cel('div','dx-fill');bar.style.width=(100*x.count/max)+'%';track.append(bar);row.append(track,cel('strong','',x.count));bars.append(row);});
  s.append(counts.length?bars:vazio());destino.append(s);
- destino.append(aviso('Valores são lançamentos manuais registrados; documentos aguardando leitura não alimentam os indicadores automaticamente.'));
 }
 function contar(alvo,valor,fmt){
  if(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches){alvo.textContent=fmt(valor);return;}
@@ -149,32 +208,216 @@ function montarTabelaOP(list){const filtr=opsBuscadas();list.append(table(['Oper
  const acoes=cel('div','dx-actions');acoes.append(botao('Painel',()=>{opDetalhe=o.id;render();}));if(dados.admin){acoes.append(botao('Editar',()=>abrirForm('operadoras',o)),botao(positivo(o.ativo)?'Desativar':'Reativar',async()=>{
  const razao=window.prompt('Motivo para alterar o status da OP:');if(razao===null)return;try{await api('dxAtivarOperadora',sessao,o.id,!positivo(o.ativo),razao);await carregar();msg('Operadora atualizada.');}catch(e){msg(e.message,true);}
  }));}return [o.nome,o.sigla||'',o.tipo||'',o.codigos||'—',o.encontro_regra||String(o.encontro_contas),positivo(o.ativo)?'Ativa':'Inativa',acoes];}));}
-function docsTabela(arr){return table(['Competência','Operadora','Documento','Tipo','Status','Data','Arquivo'],arr,r=>[compFmt(r.competencia),opNome(r.operadora),r.nome_original,r.tipo,r.status,String(r.criado_em||'').slice(0,10),linkDoc(r)]);}
-function documentos(destino){const b=cel('div','dx-row');b.append(botao('Enviar arquivos',()=>formUpload(),true));destino.append(section('Central de documentos','Uploads por operadora, competência, tipo e histórico de envio.',b));
- const s=painel('Documentos cadastrados');s.append(docsTabela(filtrados(dados.documentos)));destino.append(s);destino.append(aviso('Arquivos originais: Google Drive → Operadora → Ano → Mês → Tipo. Formatos XLS, XLSX, CSV, TXT, PDF e XML até 8 MB. A leitura automática ainda depende da validação dos modelos.'));
+function docsTabela(arr){
+ return table(['Competência','Operadora','Documento','Tipo','Status','Data','Arquivo'],arr,r=>{
+  const conferido=r.status==='CONFERIDO';
+  const acao=botao(conferido?'Reabrir conferência':'Marcar conferido',async()=>{
+   acao.disabled=true;
+   try{
+    await api('dxRegistrarConferencia',sessao,r.id,!conferido);
+    await carregar(true);
+    msg(conferido?'Conferência reaberta.':'Documento marcado como conferido.');
+   }catch(e){msg(e.message||String(e),true);}finally{acao.disabled=false;}
+  });
+  const reprocessavel=['DETRAF_RECEBIDO','DETRAF_ENVIADO'].includes(r.tipo)&&
+   ['CONFERIDO','AGUARDANDO_LEITURA','PENDENTE_CLASSIFICACAO'].includes(r.status)&&!r.processado_em;
+  const arquivo=cel('div','dx-actions');
+  arquivo.append(linkDoc(r));
+  if(Number(r.linhas_trafego))arquivo.append(botao('Ver tráfego',()=>verTrafego(r)));
+  if(reprocessavel)arquivo.append(botao('Processar arquivo',e=>processarDocumento(r,e.currentTarget)));
+  if(['CONFERIDO','AGUARDANDO_LEITURA'].includes(r.status)&&!r.processado_em)arquivo.append(acao);
+  const situacao=cel('div','',statusDocumento(r));
+  if(r.pendencia_importacao)situacao.append(cel('p','dx-muted',r.pendencia_importacao));
+  return [compFmt(r.competencia),opNome(r.operadora),r.nome_original,r.tipo,situacao,atekyBrasilia(r.criado_em,'data'),arquivo];
+ });
+}
+async function processarDocumento(documento,botaoAcao){
+ botaoAcao.disabled=true;
+ msg('Lendo o arquivo original...');
+ try{
+  const resultado=await api('dxReprocessarDocumento',sessao,documento.id);
+  await carregar(true);
+  el('dxFiltroOp').value=resultado.operadora_id;
+  el('dxFiltroComp').value=resultado.competencia;
+  mudarPagina('dashboard');
+  msg(resultado.pendencia_importacao||'Arquivo processado. Dashboard atualizado.',Boolean(resultado.pendencia_importacao));
+ }catch(erro){msg(erro.message||String(erro),true);}
+ finally{botaoAcao.disabled=false;}
+}
+async function verTrafego(r){
+ const {corpo,rodape,fechar,mostrar}=abrirDialogo('Tráfego importado');
+ const conteudo=cel('div','dx-feedback','Carregando dados do arquivo...');
+ conteudo.setAttribute('role','status');
+ corpo.append(cel('p','dx-muted',r.nome_original),conteudo);
+ rodape.append(botao('Voltar',fechar));mostrar();
+ try{
+  const linhas=await api('dxTrafegoDocumento',sessao,r.id);
+  const campos=[
+   ['credora','Credora'],['devedora','Devedora'],['ciclo_referencia','Ciclo'],['periodo_de_trafego','Período de tráfego'],
+   ['poi','POI'],['tipo_relatorio','Tipo de relatório'],['descritor','Descritor'],['gh','GH'],['chamadas','Chamadas'],
+   ['duracao','Duração'],['tarifa','Tarifa'],['valor_liquido','Valor líquido'],['pis_cofins','PIS/COFINS'],
+   ['valor_icms','ICMS'],['total_r','Total em reais'],['area_local','Área local']
+  ];
+  conteudo.replaceWith(table(campos.map(([,titulo])=>titulo),linhas,x=>campos.map(([campo])=>x[campo])));
+ }catch(e){conteudo.textContent=e.message||String(e);}
+}
+function conferenciaDocumental(operadora,competencia){
+ const painelConferencia=painel('Conferência documental');
+ if(!operadora||!competencia){
+  painelConferencia.append(vazio('Selecione a operadora e a competência para consultar os documentos obrigatórios.'));
+  return painelConferencia;
+ }
+ const conteudo=cel('div','dx-feedback','Consultando documentos...');
+ conteudo.setAttribute('role','status');
+ painelConferencia.append(conteudo);
+ api('dxConferenciaDocumental',sessao,operadora,competencia)
+  .then(checagem=>conteudo.replaceChildren(
+   table(['Tipo de documento','Situação'],checagem,r=>[r.tipo,r.status==='ARQUIVADO'?'Recebido':'Pendente'])))
+  .catch(e=>conteudo.replaceChildren(aviso(e.message||String(e))));
+ return painelConferencia;
+}
+function documentos(destino){const b=cel('div','dx-row');b.append(botao('Enviar arquivos',()=>formUpload(),true));destino.append(section('Central de documentos','Envios por operadora, competência e tipo.',b));
+ const s=painel('Documentos cadastrados');s.append(docsTabela(filtrados(dados.documentos)));destino.append(s);
  const warn=infoLimites('documentos');if(warn)destino.append(warn);}
 const ESQUEMAS={
- operadoras:{titulo:'Operadora',campos:[['nome','Nome da operadora','text'],['sigla','Sigla','text'],['tipo','Tipo','select',['Parceira','Propria']],['codigos','Códigos DETRAF (separados por vírgula)','text'],['encontro_regra','Encontro de contas','select',['Obrigatorio','Opcional','Nao realizado']],['observacoes','Observações','textarea'],['motivo','Motivo da alteração','text']]},
+ operadoras:{titulo:'operadora',campos:[
+  ['nome','Nome da operadora','text'],['sigla','Sigla','text'],
+  ['tipo','Tipo de operadora','select',['Parceira',['Propria','Própria']]],
+  ['encontro_regra','Encontro de contas','select',[['Obrigatorio','Obrigatório'],'Opcional',['Nao realizado','Não realizado']]],
+  ['codigos','Códigos DETRAF','text'],['observacoes','Observações','textarea'],['motivo','Motivo da alteração','text']
+ ]},
  competencias:{titulo:'Competência',campos:[['operadora_id','Operadora','operadora'],['competencia','Competência','month'],['status','Situação','select',['EM_CONFERENCIA','PENDENTE','AGUARDANDO_OPERADORA','CONCLUIDA']],['proxima_acao','Próxima ação','text'],['prazo','Prazo','date'],['responsavel','Responsável','text'],['observacao','Observações','textarea'],['motivo_alteracao','Motivo da alteração','text']]},
  conciliacoes:{titulo:'Conciliação',campos:[['operadora_id','Operadora','operadora'],['competencia','Competência','month'],['valor_enviado','Valor enviado','number'],['valor_recebido','Valor recebido','number'],['valor_acordado','Valor acordado','number'],['status','Status','select',['EM_CONFERENCIA','DIVERGENTE','ACORDADO','CONCLUIDO']],['observacao','Observações','textarea'],['motivo_alteracao','Motivo da alteração','text']]},
- financeiro:{titulo:'Movimento financeiro',campos:[['operadora_id','Operadora','operadora'],['competencia','Competência','month'],['natureza','Natureza','select',['PAGAR','RECEBER']],['descricao','Descrição','text'],['valor','Valor','number'],['vencimento','Vencimento','date'],['status','Status','select',['PENDENTE','BAIXADO','ESTORNADO']],['data_baixa','Data da baixa','date'],['observacao','Observações / motivo do estorno','textarea'],['motivo_alteracao','Motivo da alteração','text']]},
+ financeiro:{titulo:'Cobrança',campos:[
+  ['operadora_id','Operadora','operadora'],['competencia','Competência','month'],
+  ['natureza','Direção da cobrança','select',[['PAGAR','Recebida da operadora'],['RECEBER','Emitida para a operadora']]],
+  ['descricao','Descrição do serviço ou da cobrança','text'],['referencia_cobranca','Número da fatura, NF ou referência','text'],
+  ['data_emissao','Data de emissão','date'],['valor','Valor (R$)','number'],['vencimento','Vencimento','date'],
+  ['contato_cobranca','Contato ou e-mail de cobrança','text'],['protocolo','Protocolo de envio ou recebimento','text'],
+  ['documento_id','Documento da competência','select',[]],
+  ['status','Situação','select',[['PENDENTE','Em aberto'],['BAIXADO','Liquidada'],['ESTORNADO','Estornada']]],
+  ['data_baixa','Data do pagamento ou recebimento','date'],['observacao','Observações / motivo do estorno','textarea'],
+  ['motivo_alteracao','Motivo da alteração','text']
+ ]},
  contestacoes:{titulo:'Contestação',campos:[['operadora_id','Operadora','operadora'],['competencia','Competência','month'],['motivo','Motivo da contestação','textarea'],['valor_contestado','Valor contestado','number'],['tipo_retencao','Retenção','select',['SEM_RETENCAO','COM_RETENCAO']],['status','Status','select',['ABERTA','EM_ANALISE','AGUARDANDO_RETORNO','RETIFICADA','ENCERRADA']],['cdr_enviado','CDR enviado','checkbox'],['resposta_operadora','Resposta da operadora','textarea'],['retificacao_confirmada','Retificação confirmada','checkbox'],['vencimento','Vencimento','date'],['ultimo_contato','Último contato','date'],['proximo_retorno','Próximo retorno','date'],['observacao','Observações','textarea'],['motivo_alteracao','Motivo da alteração','text']]},
  pendencias:{titulo:'Pendência',campos:[['operadora_id','Operadora','operadora'],['competencia','Competência','month'],['origem','Origem','text'],['descricao','Descrição','textarea'],['responsavel','Responsável','text'],['prazo','Prazo','date'],['status','Status','select',['ABERTA','EM_ANDAMENTO','RESOLVIDA']],['resolucao','Resolução','textarea'],['motivo_alteracao','Motivo da alteração','text']]}
 };
-function registros(destino,tipo){const es=ESQUEMAS[tipo];if(!es){destino.append(aviso('Área não disponível.'));return;}const a=cel('div','dx-row');a.append(botao('+ Novo registro',()=>abrirForm(tipo),true));destino.append(section(es.titulo+'s','Registros vinculados à operadora e à competência, com auditoria por campo.',a));
+function cobrancas(destino,registros,operadora=''){
+ const hoje=atekyBrasilia(new Date(),'diaISO');
+ const vencido=r=>r.status==='PENDENTE'&&r.vencimento&&String(r.vencimento).slice(0,10)<hoje;
+ const total=(lista,natureza,status)=>lista.filter(r=>r.natureza===natureza&&r.status===status)
+  .reduce((n,r)=>n+Math.round(Number(r.valor||0)*100),0)/100;
+ const resumo=lista=>[
+  ['A receber',moeda(total(lista,'RECEBER','PENDENTE'))],['A pagar',moeda(total(lista,'PAGAR','PENDENTE'))],
+  ['Recebido',moeda(total(lista,'RECEBER','BAIXADO'))],['Pago',moeda(total(lista,'PAGAR','BAIXADO'))]
+ ];
+ const recebido=total(registros,'RECEBER','BAIXADO'),pago=total(registros,'PAGAR','BAIXADO');
+ const planilha=cel('a','dx-btn dx-planilha','Baixar planilha de prática');
+ planilha.href='/modelos/financeiro.xlsx';planilha.download='Financeiro-DETRAF.xlsx';
+ const acoes=cel('div','dx-actions');
+ const novo=natureza=>abrirForm('financeiro',{operadora_id:operadora||fOp(),competencia:fComp(),natureza});
+ acoes.append(planilha,botao('Registrar cobrança emitida',()=>novo('RECEBER'),true),
+  botao('Registrar cobrança recebida',()=>novo('PAGAR'),true));
+ destino.append(section('Financeiro','Acompanhe entradas e saídas por competência.',acoes),kpis(resumo(registros)));
+ const filtros=cel('div','dx-toolbar dx-financeiro-filtros');
+ const situacao=campoForm('situacao_financeira','Situação dos lançamentos','select',[
+  ['','Todas as situações'],['PENDENTE','Em aberto'],['VENCIDO','Vencidos'],['BAIXADO','Pagos ou recebidos'],['ESTORNADO','Estornados']
+ ],filtroFinanceiro);
+ const seletor=situacao.querySelector('select');
+ seletor.addEventListener('change',()=>{
+  filtroFinanceiro=seletor.value;render();
+  document.querySelector('[name="situacao_financeira"]')?.focus();
+ });
+ filtros.append(situacao,cel('p','dx-muted','Saldo realizado no recorte: '+moeda(recebido-pago)));
+ destino.append(filtros);
+ const periodos=new Map();
+ for(const r of registros){
+  const mes=r.competencia||'';
+  if(!periodos.has(mes))periodos.set(mes,[]);
+  periodos.get(mes).push(r);
+ }
+ const visiveis=[...periodos].sort(([a],[b])=>b.localeCompare(a)).map(([mes,todos])=>({
+  mes,todos,lista:todos.filter(r=>!filtroFinanceiro||(filtroFinanceiro==='VENCIDO'?vencido(r):r.status===filtroFinanceiro))
+ })).filter(r=>r.lista.length);
+ if(!visiveis.length)destino.append(vazio('Nenhum lançamento encontrado para a situação selecionada.'));
+ for(const [i,{mes,todos,lista}] of visiveis.entries()){
+  const grupo=cel('details','dx-panel dx-fin-periodo');
+  grupo.open=visiveis.length===1||Boolean(filtroFinanceiro)||(periodosFinanceirosAbertos.get(mes)??i===0);
+  grupo.addEventListener('toggle',()=>{
+   if(grupo.isConnected&&!filtroFinanceiro&&visiveis.length>1)periodosFinanceirosAbertos.set(mes,grupo.open);
+  });
+  const cabecalho=cel('summary','dx-fin-periodo-cabecalho');
+  const principal=cel('span','dx-fin-periodo-titulo',mes?'Competência '+compFmt(mes):'Sem competência informada');
+  const n=lista.length;
+  principal.append(cel('small','',n===1?'1 lançamento':n+' lançamentos'));
+  const totais=cel('span','dx-fin-periodo-totais');
+  for(const [nome,valor] of resumo(todos)){
+   const item=cel('span');item.append(cel('small','',nome),cel('strong','',valor));totais.append(item);
+  }
+  cabecalho.append(principal,totais);grupo.append(cabecalho);
+  const corpo=cel('div','dx-fin-periodo-corpo');
+  renderCobrancasPeriodo(corpo,lista,vencido);
+  grupo.append(corpo);destino.append(grupo);
+ }
+ const warn=infoLimites('financeiro');if(warn)destino.append(warn);
+}
+function renderCobrancasPeriodo(destino,lista,vencido){
+ const naturezas=[
+  ['RECEBER','Entradas','Registrar recebimento','Recebido'],
+  ['PAGAR','Saídas','Registrar pagamento','Pago']
+ ];
+ for(const [natureza,titulo,acaoBaixa,situacaoBaixa] of naturezas){
+  const registros=lista.filter(r=>r.natureza===natureza);
+  if(!registros.length)continue;
+  destino.append(cel('h3','',titulo));
+  destino.append(table(['Operadora','Referência','Descrição','Valor','Vencimento','Situação','Data da baixa','Documento','Ação'],registros,r=>{
+   const doc=(dados.documentos||[]).find(d=>d.id===r.documento_id);
+   const situacoes={PENDENTE:vencido(r)?'Vencido':'Em aberto',BAIXADO:situacaoBaixa,ESTORNADO:'Estornado'};
+   const acao=cel('div','dx-actions');
+   if(r.status==='PENDENTE')acao.append(botao(acaoBaixa,()=>formBaixa(r,acaoBaixa)));
+   acao.append(botao('Detalhes',()=>abrirForm('financeiro',r)));
+   const selo=cel('span','dx-pill'+(vencido(r)?' dx-fin-vencido':r.status==='BAIXADO'?' dx-fin-baixado':''),situacoes[r.status]||r.status);
+   return [opNome(r.operadora_id),r.referencia_cobranca,r.descricao,moeda(r.valor),atekyBrasilia(r.vencimento,'data'),
+    selo,atekyBrasilia(r.data_baixa,'data'),doc?linkDoc(doc):r.documento_id?'Vinculado':'—',acao];
+  }));
+ }
+}
+function formBaixa(registro,titulo){
+ const {form,corpo,campos,rodape,fechar,mostrar}=abrirDialogo(titulo);
+ corpo.prepend(cel('p','dx-muted',[opNome(registro.operadora_id),registro.referencia_cobranca,moeda(registro.valor)].filter(Boolean).join(' · ')));
+ const dia=campoForm('baixa_dia','Data da movimentação','date',[],atekyBrasilia(new Date(),'diaISO'));
+ dia.querySelector('input').required=true;
+ campos.append(dia,campoForm('baixa_motivo','Observação (opcional)','textarea',[],''));
+ const enviar=cel('button','dx-btn dx-primary','Confirmar baixa');enviar.type='submit';
+ const estado=cel('p','dx-form-status');estado.setAttribute('role','status');
+ rodape.append(estado,botao('Cancelar',fechar),enviar);
+ form.addEventListener('submit',async e=>{
+  e.preventDefault();enviar.disabled=true;
+  try{
+   await api('dxRegistrarBaixa',sessao,registro.id,form.elements.baixa_dia.value,form.elements.baixa_motivo.value);
+   fechar();
+   await carregar(true);
+   msg(registro.natureza==='PAGAR'?'Pagamento registrado.':'Recebimento registrado.');
+  }catch(erro){estado.textContent=erro.message||String(erro);}
+  finally{enviar.disabled=false;}
+ });
+ mostrar();
+}
+function registros(destino,tipo){const es=ESQUEMAS[tipo];if(!es){destino.append(aviso('Área não disponível.'));return;}
+ if(tipo==='financeiro'){cobrancas(destino,filtrados(dados.financeiro));return;}
+ const a=cel('div','dx-row');a.append(botao('+ Novo registro',()=>abrirForm(tipo),true));destino.append(section(es.titulo+'s','Registros vinculados à operadora e à competência, com auditoria por campo.',a));
  const reg=filtrados(dados[tipo]||[]),s=painel('Registros');let cols,render;
  const editar=r=>botao('Editar',()=>abrirForm(tipo,r));
  if(tipo==='competencias'){cols=['Competência','OP','Situação','Próxima ação','Prazo','Responsável','Editar'];render=r=>[compFmt(r.competencia),opNome(r.operadora_id),r.status,r.proxima_acao,r.prazo,r.responsavel,editar(r)];}
  if(tipo==='conciliacoes'){cols=['Competência','OP','Enviado','Recebido','Acordado','Diferença','Status','Editar'];render=r=>[compFmt(r.competencia),opNome(r.operadora_id),moeda(r.valor_enviado),moeda(r.valor_recebido),moeda(r.valor_acordado),moeda(r.diferenca),r.status,editar(r)];}
- if(tipo==='financeiro'){cols=['Competência','OP','Natureza','Valor','Status','Vencimento','Baixa','Editar'];render=r=>[compFmt(r.competencia),opNome(r.operadora_id),r.natureza,moeda(r.valor),r.status,r.vencimento,r.data_baixa,editar(r)];}
  if(tipo==='contestacoes'){cols=['Competência','OP','Motivo','Valor','Retenção','Status','CDR enviado','Retificação','Editar'];render=r=>[compFmt(r.competencia),opNome(r.operadora_id),r.motivo,moeda(r.valor_contestado),r.tipo_retencao||'',r.status,positivo(r.cdr_enviado)?'Sim':'Não',positivo(r.retificacao_confirmada)?'Confirmada':'Pendente',editar(r)];}
  if(tipo==='pendencias'){cols=['Competência','OP','Descrição','Responsável','Prazo','Status','Resolução','Editar'];render=r=>[compFmt(r.competencia),opNome(r.operadora_id),r.descricao,r.responsavel,r.prazo,r.status,r.resolucao,editar(r)];}
  s.append(table(cols,reg,render));destino.append(s);const warn=infoLimites(tipo);if(warn)destino.append(warn);
 }
-function historico(destino){destino.append(section('Histórico de alterações','Cada campo modificado é registrado com autor, data, valor anterior e novo valor.'));
+function historico(destino){destino.append(section('Histórico de alterações','Datas e horários de Brasília.'));
  const a=painel('Alterações detalhadas');const lista=(dados.historico||[]).filter(r=>!fOp()||r.operadora_id===fOp()).filter(r=>!fComp()||r.competencia===fComp());
- a.append(table(['Data e hora','Usuário','Entidade','Ação','Campo','Antes','Depois','Motivo'],lista,r=>[String(r.data_hora||'').replace('T',' ').slice(0,19),r.usuario_nome||r.usuario_login,r.entidade,r.acao,r.campo,r.antes,r.depois,r.motivo]));destino.append(a);
- const b=painel('Auditoria técnica');b.append(table(['Data','Usuário','Ação','Referência','Detalhes'],(dados.auditoria||[]).slice(0,100),r=>[r.data_hora,r.usuario,r.acao,r.referencia,r.detalhe]));destino.append(b);const warn=infoLimites('historico');if(warn)destino.append(warn);}
+ a.append(table(['Data e hora','Usuário','Entidade','Ação','Campo','Antes','Depois','Motivo'],lista,r=>[atekyBrasilia(r.data_hora,'dataHora'),r.usuario_nome||r.usuario_login,r.entidade,r.acao,r.campo,r.antes,r.depois,r.motivo]));destino.append(a);
+ const b=painel('Auditoria técnica');b.append(table(['Data e hora','Usuário','Ação','Referência','Detalhes'],(dados.auditoria||[]).slice(0,100),r=>[atekyBrasilia(r.data_hora,'dataHora'),r.usuario,r.acao,r.referencia,r.detalhe]));destino.append(b);const warn=infoLimites('historico');if(warn)destino.append(warn);}
 function opRegistros(tipo,op){return (dados[tipo]||[]).filter(r=>(r.operadora_id||r.operadora)===op.id).filter(r=>!fComp()||r.competencia===fComp());}
 function renderDetalhe(destino){const op=(dados.operadoras||[]).find(o=>o.id===opDetalhe);if(!op){opDetalhe='';render();return;}
  const voltar=cel('button','dx-crumb','← Voltar à Central DETRAF');voltar.addEventListener('click',()=>{opDetalhe='';render();});destino.append(voltar);
@@ -183,35 +426,204 @@ function renderDetalhe(destino){const op=(dados.operadoras||[]).find(o=>o.id===o
  const b=botao(label,()=>{abaDetalhe=key;renderDetalheSoConteudo(op);});b.classList.toggle('active',abaDetalhe===key);b.dataset.dxTab=key;tabs.append(b);});wrap.append(tabs);
  const bloco=cel('div');bloco.id='dxDetailBody';wrap.append(bloco);destino.append(wrap);renderDetalheSoConteudo(op);}
 function renderDetalheSoConteudo(op){el('dxPanel').querySelectorAll('[data-dx-tab]').forEach(b=>b.classList.toggle('active',b.dataset.dxTab===abaDetalhe));const alvo=el('dxDetailBody');limpa(alvo);
- if(abaDetalhe==='resumo'){const docs=opRegistros('documentos',op),pen=opRegistros('pendencias',op),fin=opRegistros('financeiro',op);const soma=t=>fin.filter(x=>x.status==='PENDENTE'&&x.natureza===t).reduce((n,x)=>n+Number(x.valor||0),0);
- alvo.append(kpis([['Documentos',docs.length],['A pagar',moeda(soma('PAGAR'))],['A receber',moeda(soma('RECEBER'))],['Pendências abertas',pen.filter(x=>x.status!=='RESOLVIDA').length]]));alvo.append(aviso('Dados financeiros lançados manualmente; nenhum pagamento é criado a partir dos arquivos enviados.'));return;}
- if(abaDetalhe==='historico'){const lista=(dados.historico||[]).filter(x=>x.operadora_id===op.id).filter(x=>!fComp()||x.competencia===fComp());alvo.append(table(['Quando','Quem','Entidade','Campo','Antes','Depois'],lista,x=>[x.data_hora,x.usuario_nome,x.entidade,x.campo,x.antes,x.depois]));return;}
- if(abaDetalhe==='documentos'){const a=botao('Enviar documentos desta OP',()=>formUpload(op),true);alvo.append(a,docsTabela(opRegistros('documentos',op)));return;}
+ if(abaDetalhe==='resumo'){const docs=opRegistros('resumoDocumentos',op),pen=opRegistros('pendencias',op),fin=opRegistros('financeiro',op);const soma=t=>fin.filter(x=>x.status==='PENDENTE'&&x.natureza===t).reduce((n,x)=>n+Number(x.valor||0),0);
+ alvo.append(kpis([['Documentos',docs.reduce((n,r)=>n+r.total,0)],['A pagar',moeda(soma('PAGAR'))],['A receber',moeda(soma('RECEBER'))],['Pendências abertas',pen.filter(x=>x.status!=='RESOLVIDA').length]]));return;}
+ if(abaDetalhe==='historico'){const lista=(dados.historico||[]).filter(x=>x.operadora_id===op.id).filter(x=>!fComp()||x.competencia===fComp());alvo.append(table(['Data e hora · Brasília','Quem','Entidade','Campo','Antes','Depois'],lista,x=>[atekyBrasilia(x.data_hora,'dataHora'),x.usuario_nome,x.entidade,x.campo,x.antes,x.depois]));return;}
+ if(abaDetalhe==='documentos'){const a=botao('Enviar arquivos',()=>formUpload({operadora:op.id}),true);alvo.append(a,conferenciaDocumental(op.id,fComp()),docsTabela(opRegistros('documentos',op)));return;}
+ if(abaDetalhe==='financeiro'){cobrancas(alvo,opRegistros('financeiro',op),op.id);return;}
  const typ=abaDetalhe;if(!ESQUEMAS[typ])return;
  alvo.append(botao('+ Novo registro',()=>abrirForm(typ,{operadora_id:op.id,competencia:fComp()}),true));
  const reg=opRegistros(typ,op);alvo.append(table(['Competência','Situação / Natureza','Valor / Descrição','Ação'],reg,x=>[compFmt(x.competencia),x.status||x.natureza||'',x.valor!==undefined?moeda(x.valor):x.descricao||x.motivo||x.proxima_acao||x.observacao||'',botao('Editar',()=>abrirForm(typ,x))]));}
-function fecharModal(){limpa(el('dxModalHost'));}
+function abrirDialogo(titulo,classe=''){
+ const host=el('dxModalHost');
+ host.querySelector('dialog')?.close();
+ const modal=cel('dialog','dx-modal'+(classe?' '+classe:''));
+ const topo=cel('header','dx-modal-head'),h=cel('h2','',titulo);
+ h.id='dxModalTitle';modal.setAttribute('aria-labelledby',h.id);
+ const fechar=()=>{if(modal.open)modal.close();};
+ const encerrar=botao('×',fechar);encerrar.classList.add('dx-close');encerrar.setAttribute('aria-label','Fechar');
+ topo.append(h,encerrar);
+ const form=cel('form','dx-form'),corpo=cel('div','dx-form-body'),campos=cel('div','dx-fields'),rodape=cel('footer','dx-form-footer');
+ corpo.append(campos);form.append(corpo,rodape);modal.append(topo,form);
+ modal.addEventListener('click',e=>{
+  if(e.target!==modal)return;
+  const {left,right,top,bottom}=modal.getBoundingClientRect();
+  if(e.clientX<left||e.clientX>right||e.clientY<top||e.clientY>bottom)fechar();
+ });
+ modal.addEventListener('close',()=>modal.remove(),{once:true});
+ host.replaceChildren(modal);
+ return {form,corpo,campos,rodape,fechar,mostrar:()=>{
+  const primeiro=form.querySelector('input:not([type="checkbox"]), select, textarea');
+  primeiro?.setAttribute('autofocus','');
+  modal.showModal();
+ }};
+}
 function campoForm(id,rotulo,tipo,options,valor){const field=cel('label','dx-field');if(tipo==='textarea')field.classList.add('wide');field.append(cel('span','',rotulo));let input;
- if(tipo==='select'||tipo==='operadora'){input=cel('select');const opts=tipo==='operadora'?(dados.operadoras||[]).map(o=>[o.id,(o.sigla||o.nome)+' — '+o.nome]):options.map(x=>[x,x]);if(tipo==='operadora')input.append(new Option('Selecione a operadora',''));opts.forEach(([v,label])=>input.append(new Option(label,v)));}
+ if(tipo==='select'||tipo==='operadora'){input=cel('select');const opts=tipo==='operadora'?(dados.operadoras||[]).map(o=>[o.id,(o.sigla||o.nome)+' — '+o.nome]):options.map(x=>Array.isArray(x)?x:[x,x]);if(tipo==='operadora')input.append(new Option('Selecione a operadora',''));opts.forEach(([v,label])=>input.append(new Option(label,v)));}
  else if(tipo==='textarea'){input=cel('textarea');input.rows=3;}
  else {input=cel('input');input.type=tipo==='checkbox'?'checkbox':tipo==='number'?'number':tipo==='month'?'month':tipo==='date'?'date':'text';if(tipo==='number'){input.min='0';input.step='0.01';}}
- input.name=id;if(tipo==='checkbox')input.checked=positivo(valor);else if(valor!==null&&valor!==undefined)input.value=String(valor);
+ input.name=id;if(tipo==='checkbox'){input.checked=positivo(valor);field.classList.add('dx-check');}else if(valor!==null&&valor!==undefined)input.value=String(valor);
  field.append(input);return field;}
+function prepararFormCobranca(form,registro){
+ const campo=nome=>form.elements.namedItem(nome);
+ const op=campo('operadora_id'),comp=campo('competencia'),doc=campo('documento_id');
+ for(const nome of ['operadora_id','competencia','natureza','valor'])campo(nome).required=true;
+ const atualizarDocumentos=(selecionado='')=>{
+  doc.replaceChildren(new Option('Sem documento vinculado',''));
+  for(const arquivo of dados.documentos||[]){
+   if(arquivo.operadora===op.value&&arquivo.competencia===comp.value){
+    doc.append(new Option(arquivo.nome_original+' · '+arquivo.tipo,arquivo.id));
+   }
+  }
+  if(selecionado&&![...doc.options].some(o=>o.value===selecionado)){
+   doc.append(new Option('Documento já vinculado',selecionado));
+  }
+  doc.value=selecionado;
+ };
+ atualizarDocumentos(registro.documento_id||'');
+ op.addEventListener('change',()=>atualizarDocumentos());
+ comp.addEventListener('change',()=>atualizarDocumentos());
+}
 function abrirForm(tipo,registro){const es=ESQUEMAS[tipo];if(!es)return;registro=registro||{};
- const host=el('dxModalHost');limpa(host);const overlay=cel('div','dx-overlay'),modal=cel('div','dx-modal');const topo=cel('div','dx-sectionbar');topo.append(cel('h2','',(registro.id?'Editar ':'Nova ')+es.titulo),botao('✕ Fechar',fecharModal));modal.append(topo);
- const form=cel('form');const campos=cel('div','dx-fields');es.campos.forEach(c=>{const value=registro[c[0]]!==undefined?registro[c[0]]:c[0]==='operadora_id'?fOp():c[0]==='competencia'?fComp():undefined;campos.append(campoForm(c[0],c[1],c[2],c[3]||[],value));});form.append(campos);const status=cel('p','dx-feedback');const enviar=cel('button','dx-btn dx-primary',registro.id?'Salvar alterações':'Cadastrar');enviar.type='submit';form.append(enviar,status);
+ const titulo=(registro.id?'Editar ':'Nova ')+es.titulo.toLocaleLowerCase('pt-BR');
+ const {form,campos,rodape,fechar,mostrar}=abrirDialogo(titulo,tipo==='operadoras'?'dx-modal-operadora':'');
+ for(const [id,rotulo,formato,opcoes] of es.campos){
+  const valor=registro[id]??(id==='operadora_id'?fOp():id==='competencia'?fComp():undefined);
+  const campo=campoForm(id,rotulo,formato,opcoes||[],valor);
+  if(tipo==='operadoras'&&id==='nome')campo.querySelector('input').required=true;
+  if(tipo==='operadoras'&&['codigos','motivo'].includes(id))campo.classList.add('wide');
+  if(tipo==='operadoras'&&id==='codigos'){
+   const dica=cel('small','dx-field-hint','Separe os códigos por vírgula.');
+   dica.id='dxDicaCodigos';
+   campo.querySelector('input').setAttribute('aria-describedby',dica.id);
+   campo.append(dica);
+  }
+  campos.append(campo);
+ }
+ const status=cel('p','dx-form-status');status.setAttribute('role','status');
+ const enviar=cel('button','dx-btn dx-primary',registro.id?'Salvar alterações':'Cadastrar');enviar.type='submit';
+ rodape.append(status,botao('Cancelar',fechar),enviar);
+ if(tipo==='financeiro')prepararFormCobranca(form,registro);
  form.addEventListener('submit',async e=>{e.preventDefault();enviar.disabled=true;status.textContent='Salvando...';const obj={...registro};for(const campo of es.campos){const input=form.elements.namedItem(campo[0]);obj[campo[0]]=campo[2]==='checkbox'?input.checked:input.value;}
- try{if(tipo==='operadoras')await api('dxSalvarOperadora',sessao,obj);else await api('dxSalvarRegistro',sessao,tipo,obj);fecharModal();await carregar();msg('Registro salvo, com histórico de alterações.');}catch(err){status.textContent=err.message||String(err);status.style.color='#ffbcc8';}finally{enviar.disabled=false;}});modal.append(form);overlay.append(modal);overlay.addEventListener('click',e=>{if(e.target===overlay)fecharModal();});host.append(overlay);}
+ try{if(tipo==='operadoras')await api('dxSalvarOperadora',sessao,obj);else await api('dxSalvarRegistro',sessao,tipo,obj);fechar();await carregar();msg('Registro salvo, com histórico de alterações.');}catch(err){status.textContent=err.message||String(err);status.style.color='#ffbcc8';}finally{enviar.disabled=false;}});mostrar();}
 async function base64Arquivo(file){return new Promise((resolve,reject)=>{const leitor=new FileReader();leitor.onload=()=>resolve(String(leitor.result).split(',')[1]);leitor.onerror=()=>reject(Error('Não foi possível ler o arquivo.'));leitor.readAsDataURL(file);});}
-function formUpload(op){const host=el('dxModalHost');limpa(host);const overlay=cel('div','dx-overlay'),modal=cel('div','dx-modal');const top=cel('div','dx-sectionbar');top.append(cel('h2','','Importar documentos'),botao('✕ Fechar',fecharModal));modal.append(top);
- const form=cel('form'),campos=cel('div','dx-fields');campos.append(campoForm('operadora_id','Operadora','operadora',[],op?.id||fOp()),campoForm('competencia','Competência','month',[],fComp()),campoForm('tipo','Tipo de documento','select',[
-  'DETRAF_RECEBIDO','DETRAF_ENVIADO','ENCONTRO_CONTAS','NF_RECEBIDA','NF_ENVIADA','CONTESTACAO','COMPROVANTE','OUTRO'],''));
- const f=campoForm('arquivos','Arquivos (máximo 8 MB cada)','text',[],'');const input=f.querySelector('input');input.type='file';input.accept='.xls,.xlsx,.csv,.txt,.pdf,.xml';input.multiple=true;campos.append(f);form.append(campos,aviso('Documentos serão armazenados no Drive com status AGUARDANDO_LEITURA; não são processados financeiramente automaticamente.'));
- const btn=cel('button','dx-btn dx-primary','Enviar arquivos');btn.type='submit';const estado=cel('p','dx-feedback');form.append(btn,estado);form.addEventListener('submit',async e=>{e.preventDefault();btn.disabled=true;const opid=form.elements.namedItem('operadora_id').value,comp=form.elements.namedItem('competencia').value,tipo=form.elements.namedItem('tipo').value;const fs=Array.from(input.files||[]);let ok=0,erros=[];
- for(const arq of fs){try{if(!arq.size||arq.size>8*1024*1024)throw Error('Limite de 8 MB ou arquivo vazio.');estado.textContent='Enviando '+arq.name+'...';const b=await base64Arquivo(arq);await api('dxEnviarDocumento',sessao,{operadora_id:opid,competencia:comp,tipo,nome:arq.name,base64:b});ok++;}catch(err){erros.push(arq.name+': '+(err.message||err));}}
- estado.textContent=ok+' arquivo(s) importado(s). '+erros.join(' | ');estado.style.color=erros.length?'#ffcad5':'#9be8c2';btn.disabled=false;if(ok){await carregar();}}
- );modal.append(form);overlay.append(modal);overlay.addEventListener('click',e=>{if(e.target===overlay)fecharModal();});host.append(overlay);}
-function iniciarEventos(){if(iniciado)return;iniciado=true;el('dxRefresh').addEventListener('click',()=>carregar().catch(()=>{}));el('dxLimpar').addEventListener('click',()=>{el('dxFiltroOp').value='';el('dxFiltroComp').value='';pesquisa='';render();});el('dxFiltroOp').addEventListener('change',render);el('dxFiltroComp').addEventListener('change',render);el('dxNav').addEventListener('click',e=>{const b=e.target.closest('[data-dx-page]');if(b)mudarPagina(b.dataset.dxPage);});}
+function formUpload({operadora=fOp(),automatico=false}={}){
+ const {form,campos,rodape,fechar,mostrar}=abrirDialogo(automatico?'Importar automaticamente':'Enviar documentos');
+ if(!automatico){
+  const selecionar=(nome,rotulo,tipo,opcoes,valor)=>{
+   const campo=campoForm(nome,rotulo,tipo,opcoes,valor);
+   campo.querySelector('input,select').required=true;
+   return campo;
+  };
+  campos.append(selecionar('operadora_id','Operadora','operadora',[],operadora),
+   selecionar('competencia','Competência','month',[],fComp()),
+   selecionar('tipo','Tipo de documento','select',[
+    ['DETRAF_RECEBIDO','DETRAF recebido'],['DETRAF_ENVIADO','DETRAF enviado'],['ENCONTRO_CONTAS','Encontro de contas'],
+    ['NF_RECEBIDA','Nota fiscal recebida'],['NF_ENVIADA','Nota fiscal enviada'],['CONTESTACAO','Contestação'],
+    ['COMPROVANTE','Comprovante'],['OUTRO','Outro']
+   ],'DETRAF_RECEBIDO'));
+ }
+ const f=campoForm('arquivos','Arquivos','text',[],'');f.classList.add('wide');const input=f.querySelector('input');
+ input.type='file';input.accept=automatico?'.xlsx,.csv,.txt':'.xls,.xlsx,.csv,.txt,.pdf,.xml';input.multiple=true;input.required=true;
+ const dica=cel('small','dx-field-hint',automatico?
+  'Até 8 MB por arquivo. Aceita planilhas DETRAF reconhecidas e o modelo tabular em CSV, TXT ou XLSX.':
+  'Até 8 MB por arquivo. Formatos XLS, XLSX, CSV, TXT, PDF e XML.');
+ dica.id='dxDicaArquivos';input.setAttribute('aria-describedby',dica.id);f.append(dica);campos.append(f);
+ const modelo=botao('Baixar modelo CSV',()=>{
+  const texto='operadora;competencia;tipo_documento;referencia_cobranca;valor;vencimento\nSIGLA;2026-10;NF_RECEBIDA;NF-123;150,00;2026-11-30\n';
+  const url=URL.createObjectURL(new Blob([texto],{type:'text/csv;charset=utf-8'}));
+  const link=cel('a');link.href=url;link.download='modelo-importacao-ateky.csv';link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+ });
+ campos.append(botao(automatico?'Voltar ao envio por operadora':'Usar importação automática',()=>formUpload({operadora,automatico:!automatico})));
+ if(automatico)campos.append(modelo);
+ const btn=cel('button','dx-btn dx-primary','Enviar arquivos');btn.type='submit';
+ const estado=cel('p','dx-form-status');estado.setAttribute('role','status');
+ let ultimoEnvio;
+ const abrirDashboard=()=>{
+  fechar();
+  el('dxFiltroOp').value=ultimoEnvio.operadora;
+  el('dxFiltroComp').value=ultimoEnvio.competencia;
+  mudarPagina('dashboard');
+  msg(ultimoEnvio.mensagem);
+ };
+ const ver=botao('Ver dashboard',async()=>{
+  ver.disabled=true;
+  try{await carregar(true);abrirDashboard();}
+  catch{estado.textContent=ultimoEnvio.mensagem+' A atualização do dashboard falhou. Tente novamente.';}
+  finally{ver.disabled=false;}
+ });
+ ver.hidden=true;
+ rodape.append(estado,botao('Cancelar',fechar),ver,btn);
+ form.addEventListener('submit',async e=>{
+  e.preventDefault();
+  if(btn.disabled)return;
+  btn.disabled=true;ver.hidden=true;
+  estado.style.color='';
+  const cadastro=automatico?null:{
+   operadora_id:form.elements.operadora_id.value,competencia:form.elements.competencia.value,tipo:form.elements.tipo.value
+  };
+  const enviados=[];
+  const erros=[];
+  try{
+   for(const arquivo of input.files){
+    try{
+     if(!arquivo.size||arquivo.size>8*1024*1024)throw Error('Limite de 8 MB ou arquivo vazio.');
+     estado.textContent=(automatico?'Lendo ':'Enviando ')+arquivo.name+'...';
+     const base64=await base64Arquivo(arquivo);
+     if(automatico)enviados.push(await api('dxImportarDocumento',sessao,{nome:arquivo.name,base64}));
+     else{
+      await api('dxEnviarDocumento',sessao,{...cadastro,nome:arquivo.name,base64});
+      enviados.push(cadastro);
+     }
+    }catch(err){erros.push(arquivo.name+': '+(err.message||err));}
+   }
+   const registros=enviados.reduce((n,r)=>n+Object.values(r.totais||{}).reduce((s,v)=>s+v,0),0);
+   const mensagem=(enviados.length===1?'1 arquivo importado.':enviados.length+' arquivos importados.')+
+    (registros===1?' 1 registro lançado.':registros?' '+registros+' registros lançados.':'');
+   estado.textContent=[mensagem,...erros].join(' ');
+   if(erros.length)estado.style.color='#ffcad5';
+   if(!enviados.length)return;
+   input.value='';
+   const operadoras=new Set(enviados.map(r=>r.operadora_id)), competencias=new Set(enviados.map(r=>r.competencia));
+   ultimoEnvio={
+    operadora:operadoras.size===1?enviados[0].operadora_id:'',
+    competencia:competencias.size===1?enviados[0].competencia:'',
+    mensagem
+   };
+   try{
+    await carregar(true);
+    if(erros.length)ver.hidden=false;
+    else if(automatico&&form.closest('dialog')?.open)abrirDashboard();
+    else if(form.closest('dialog')?.open){
+     fechar();
+     el('dxFiltroOp').value=ultimoEnvio.operadora;
+     el('dxFiltroComp').value=ultimoEnvio.competencia;
+     if(opDetalhe)opDetalhe=ultimoEnvio.operadora;
+     render();msg(mensagem);
+    }
+    else msg(mensagem);
+   }catch{
+    estado.textContent+=' A importação foi salva. Use Ver dashboard para recarregar.';
+    ver.hidden=false;
+   }
+  }finally{btn.disabled=false;}
+ });
+ mostrar();
+}
+function iniciarEventos(){
+ if(iniciado)return;iniciado=true;
+ el('dxRefresh').addEventListener('click',()=>carregar().catch(()=>{}));
+ el('dxLimpar').addEventListener('click',()=>{
+  el('dxFiltroOp').value='';el('dxFiltroComp').value='';pesquisa='';opDetalhe='';render();
+ });
+ el('dxFiltroOp').addEventListener('change',()=>{
+  if(opDetalhe)opDetalhe=fOp();
+  render();
+ });
+ el('dxFiltroComp').addEventListener('change',render);
+ el('dxNav').addEventListener('click',e=>{const b=e.target.closest('[data-dx-page]');if(b)mudarPagina(b.dataset.dxPage);});
+}
 window.dtInicializar=async function(token){if(typeof token!=='string'||!token)throw Error('Sessão do Organizacional ausente.');sessao=token;iniciarEventos();await carregar();};
 })();
 </script>

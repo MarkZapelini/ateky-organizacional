@@ -4,9 +4,20 @@
   "type": "module",
   "scripts": {
     "verificar": "node tools/verificar.mjs",
-    "local:instalar": "node tools/local/instalar.mjs",
-    "local": "node tools/local/servidor.mjs",
-    "test": "node tools/testar.mjs",
+    "db:preparar": "node --env-file-if-exists=.local/postgres.env backend/admin.mjs preparar",
+    "db:migrar": "node --env-file-if-exists=.local/postgres.env backend/admin.mjs migrar",
+    "db:licoes": "node --env-file-if-exists=.local/postgres.env backend/admin.mjs licoes",
+    "local:instalar": "node --env-file-if-exists=.local/postgres.env tools/local/instalar.mjs",
+    "local": "node --env-file-if-exists=.local/postgres.env tools/local/servidor.mjs",
+    "start": "node tools/local/servidor.mjs",
+    "test": "node --env-file-if-exists=.local/postgres.env tools/testar.mjs",
     "build": "node tools/build.mjs"
+  },
+  "dependencies": {
+    "csv-parse": "^7.0.3",
+    "fflate": "^0.8.3",
+    "pg": "^8.23.0",
+    "read-excel-file": "^9.3.20",
+    "unzipper-esm": "^0.13.3"
   }
 }
